@@ -182,6 +182,13 @@ if "-y|--yes)" not in nm:
 status_fn = re.search(r"(?ms)^cmd_status\(\) \{.*?^\}", nm)
 if not status_fn or "return 0" not in status_fn.group(0):
     fail("netmode：cmd_status 没有显式 return 0，LuCI 会把只读状态页判为失败")
+# 被 $( ) 调用的辅助函数里不能出现 die：die 只退出子 shell，父进程会拿空值继续写配置
+helper = re.search(r"(?ms)^resolve_bypass_lan\(\) \{.*?^\}", nm)
+if not helper:
+    fail("netmode：找不到 resolve_bypass_lan")
+elif "die " in helper.group(0):
+    fail("netmode：resolve_bypass_lan 里用了 die，在 $( ) 中会静默失败（LAN IP 可能被写成空）")
+
 dhcp_off = re.search(r"(?ms)off\)(.*?);;", nm)
 if not dhcp_off or "ra='disabled'" not in dhcp_off.group(1) or "dhcpv6='disabled'" not in dhcp_off.group(1):
     fail("netmode：dhcp off 没有同时关 RA/DHCPv6，客户端仍会拿到 IPv6 网关")

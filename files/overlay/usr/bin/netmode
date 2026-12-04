@@ -108,6 +108,7 @@ is_valid_mask() {
 }
 
 same_subnet() {
+	is_valid_mask "$3" || return 1
 	awk -v a="$1" -v b="$2" -v m="$3" 'BEGIN {
 		split(a, A, "."); split(b, B, "."); split(m, M, ".")
 		p = 0
@@ -401,18 +402,37 @@ commit_all() {
 	uci -q commit ${CONF} 2>/dev/null || true
 }
 
+# 未显式给上游时自动挑一个：LAN 网关 > 默认路由网关（仅当它与本机同网段，
+# 也就是 WAN 是从主路由 DHCP 拿到地址的情况）> DEFAULT_UPSTREAM。
+# PPPoE 拨号时默认路由指向运营商网关，网段不同，会被这里过滤掉，回落到 .254。
+pick_upstream() {
+	local gw mask ip
+	ip="${1:-$DEFAULT_LAN_BYPASS}"
+	mask=$(lan_mask)
+	gw=$(uci -q get network.lan.gateway 2>/dev/null)
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && same_subnet "$gw" "$ip" "$mask"; then
+		echo "$gw"
+		return 0
+	fi
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && same_subnet "$gw" "$ip" "$mask"; then
+		echo "$gw"
+		return 0
+	fi
+	echo "$DEFAULT_UPSTREAM"
+}
+
 # 旁路由默认本机地址：未指定则用 192.168.2.10
 resolve_bypass_lan() {
 	local ip="$1" up="$2" mask
 	if [ -z "$ip" ]; then
 		ip=$DEFAULT_LAN_BYPASS
 	fi
-	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
+	is_host_ipv4 "$ip" || return 1
 	mask=$(lan_mask)
-	is_valid_mask "$mask" || die "LAN 掩码不是连续掩码（$mask），请先在 network 里修正"
-	same_subnet "$up" "$ip" "$mask" \
-		|| die "本机地址 $ip 与主路由 $up 不在同一网段（掩码 $mask）"
-	[ "$ip" = "$up" ] && die "本机地址不能与主路由相同: $ip"
+	is_valid_mask "$mask" || return 1
+	same_subnet "$up" "$ip" "$mask" || return 1
+	[ "$ip" != "$up" ] || return 1
 	echo "$ip"
 }
 
@@ -456,10 +476,26 @@ cmd_status() {
 cmd_bypass() {
 	local up ip
 	ensure_conf
-	up="${1:-$(upstream)}"
+	ip="${2:-$DEFAULT_LAN_BYPASS}"
+	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
+
+	if [ -n "${1:-}" ]; then
+		up="$1"
+	else
+		up=$(pick_upstream "$ip")
+		case "$up" in
+			"$DEFAULT_UPSTREAM") log "bypass: 未探测到同网段主路由，回落 $DEFAULT_UPSTREAM" ;;
+			*) echo "提示: 未指定上游，已自动探测到主路由 $up" ;;
+		esac
+	fi
 	is_host_ipv4 "$up" || die "主路由地址不合法: $up"
 
-	ip=$(resolve_bypass_lan "${2:-}" "$up")
+	# 注意：不能在这里调用会 die 的函数——$( ) 只退出子 shell，父进程会拿着空串继续写配置
+	local newip
+	newip=$(resolve_bypass_lan "$ip" "$up") \
+		|| die "本机地址 $ip 与主路由 $up 不在同一网段/与主路由相同，或 LAN 掩码 $(lan_mask) 非法"
+	[ -n "$newip" ] || die "内部错误: 本机地址解析为空，已中止（未改动配置）"
+	ip="$newip"
 
 	need_yes "切换为旁路由？（本机 $ip，上游 $up，关 DHCP）" || exit 1
 	backup_once

@@ -19,9 +19,12 @@ log() { logger -t wgctl "$*" 2>/dev/null || true; }
 die() { echo "错误: $*" >&2; exit 1; }
 
 is_ipv4() {
+	[ -n "$1" ] || return 1
+	# 与 netmode 对齐：拒绝前导零（010 会被当八进制或被 netifd 拒绝）
 	echo "$1" | awk -F. '
 		NF != 4 { exit 1 }
-		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1 }
+		{ for (i = 1; i <= 4; i++)
+			if ($i !~ /^[0-9]+$/ || $i ~ /^0[0-9]/ || $i+0 > 255) exit 1 }
 		{ exit 0 }'
 }
 
