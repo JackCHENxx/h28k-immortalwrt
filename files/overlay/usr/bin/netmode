@@ -321,6 +321,62 @@ set_bypass_lan_firewall() {
 	}
 }
 
+# 按当前 LAN 地址/掩码重算 DHCP 池。
+# start 是相对网络地址的偏移，limit 是地址个数（dnsmasq 用 ipcalc 拼成 range）。
+# 默认 /24 的结果就是 38/206，与 adapt.py 写进默认配置的池一致；
+# 掩码更小时（/25 /26 /28…）按可用主机数收缩，避免 END 溢出到广播地址。
+sync_dhcp_pool() {
+	local res start limit
+	res=$(awk -v m="$(lan_mask)" -v ip="$(lan_ip)" 'BEGIN {
+		n = split(m, M, ".")
+		if (n != 4) exit 1
+		mv = 0
+		for (i = 1; i <= 4; i++) {
+			if (M[i] !~ /^[0-9]+$/ || M[i]+0 > 255) exit 1
+			mv = mv * 256 + M[i]
+		}
+		p = -1
+		for (k = 0; k <= 32; k++) {
+			if (mv == 4294967295 - (2 ^ (32 - k) - 1)) { p = k; break }
+		}
+		if (p < 0) exit 2                      # 非连续掩码
+		hosts = 2 ^ (32 - p) - 2               # 可用主机数（去掉网络/广播）
+		if (hosts < 8) exit 3                  # 子网太小，不发 DHCP
+		reserve = (hosts >= 254) ? 10 : 2      # 末尾预留
+		start = 38
+		if (start + reserve + 1 > hosts) start = int(hosts / 4)
+		if (start < 2) start = 2
+		limit = hosts - start - reserve
+		# 本机地址若落在池内，把池起点推到它后面
+		nip = split(ip, I, ".")
+		if (nip == 4) {
+			iv = 0
+			for (i = 1; i <= 4; i++) iv = iv * 256 + I[i]
+			net = iv - (iv % 2 ^ (32 - p))
+			off = iv - net
+			if (off >= start && off < start + limit) {
+				start = off + 1
+				limit = hosts - start - reserve
+			}
+		}
+		if (limit < 1) exit 4
+		printf "%d %d", start, limit
+	}' 2>/dev/null)
+	case "$?" in
+		0) ;;
+		3) echo "提示: LAN 掩码 $(lan_mask) 太小（可用主机不足 8 个），未调整 DHCP 池" >&2; return 0 ;;
+		4) echo "提示: 本机地址占满了可用地址，未调整 DHCP 池" >&2; return 0 ;;
+		*) echo "警告: 无法解析 LAN 掩码 $(lan_mask)，DHCP 池保持原值，请手工检查" >&2; log "dhcp pool: bad mask"; return 0 ;;
+	esac
+	start=${res%% *}
+	limit=${res##* }
+	[ -n "$start" ] && [ -n "$limit" ] || return 0
+	uci -q set dhcp.lan.start="$start"
+	uci -q set dhcp.lan.limit="$limit"
+	uci -q set dhcp.lan.leasetime='24h'
+	log "dhcp pool: start=$start limit=$limit mask=$(lan_mask)"
+}
+
 commit_all() {
 	uci -q commit network
 	uci -q commit dhcp
@@ -443,6 +499,7 @@ cmd_router() {
 	uci -q set network.lan.ipaddr="$ip"
 	set_mode_marker router
 	set_router_lan_firewall
+	sync_dhcp_pool
 	enable_wan
 	# 只把"没配过"的 WAN 拉成 DHCP；pppoe / static 保持用户原配置，不销毁
 	case "$(uci -q get network.wan.proto 2>/dev/null)" in
@@ -472,7 +529,9 @@ cmd_lanip() {
 	backup_once
 	uci -q set network.lan.proto='static'
 	uci -q set network.lan.ipaddr="$1"
+	sync_dhcp_pool
 	uci -q commit network
+	uci -q commit dhcp
 	/etc/init.d/network reload >/dev/null 2>&1 || true
 	log "lanip -> $1"
 	echo "LAN IP 已设为 $1，请用新地址重新访问"
@@ -484,6 +543,7 @@ cmd_dhcp() {
 			uci -q set dhcp.lan.ignore='0'
 			uci -q set dhcp.lan.dhcpv6='server'
 			uci -q set dhcp.lan.ra='server'
+			sync_dhcp_pool
 			;;
 		off)
 			uci -q set dhcp.lan.ignore='1'
@@ -542,6 +602,7 @@ cmd_setup() {
 			uci -q delete network.wan.password 2>/dev/null
 			enable_wan
 			set_router_lan_firewall
+			sync_dhcp_pool
 			commit_all
 			reload_all || echo "警告: 重载异常，可执行 netmode restore"
 			log "setup dhcp lan=$ip"
@@ -566,6 +627,7 @@ cmd_setup() {
 			uci -q set network.wan.password="$pass"
 			enable_wan
 			set_router_lan_firewall
+			sync_dhcp_pool
 			commit_all
 			reload_all || echo "警告: 重载异常，可执行 netmode restore"
 			log "setup pppoe user=$user lan=$ip"

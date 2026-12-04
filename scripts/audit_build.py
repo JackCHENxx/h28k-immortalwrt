@@ -188,6 +188,10 @@ if "network.lan.proto='static'" not in nm:
     fail("netmode：改 LAN 地址前没有先把 proto 设成 static，DHCP/客户端模式下会静默失效")
 if nm.count("uci -q set network.lan.proto='static'") < 4:
     fail("netmode：bypass/router/lanip/setup 都应在改地址前设 proto=static")
+if "sync_dhcp_pool" not in nm:
+    fail("netmode：缺 DHCP 池按掩码重算（/25 及更小掩码会溢出子网）")
+if nm.count("sync_dhcp_pool") < 5:
+    fail("netmode：sync_dhcp_pool 没有接到 lanip/router/setup/dhcp on 上")
 if "$i ~ /^0./" not in nm:
     fail("netmode：is_ipv4 没拒绝前导零（192.168.2.010 会导致 LAN 起不来）")
 
