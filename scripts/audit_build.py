@@ -141,6 +141,8 @@ for path in [
     kit / "files/overlay/etc/uci-defaults/98-wireguard",
     kit / "files/overlay/etc/uci-defaults/99-openclash-firewall-guard",
     kit / "files/overlay/etc/init.d/openclash-firewall-guard",
+    kit / "files/overlay/usr/bin/netmode",
+    kit / "files/overlay/etc/uci-defaults/99-h28k-tuning",
 ]:
     cmd = ["bash", "-n", str(path)] if path.suffix == ".sh" or path.name == "build.sh" else ["sh", "-n", str(path)]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -163,6 +165,36 @@ if "scripts/fingerprint.py" not in wf or "should_build" not in wf:
 if "fingerprint: " not in read(kit / "scripts/fingerprint.py"):
     fail("build-info.txt 没有记录 fingerprint")
 
+
+# 网络向导后端（netmode）：默认地址、非交互确认、IPv6 一致性、状态退出码
+nm = read(kit / "files/overlay/usr/bin/netmode")
+if "DEFAULT_LAN_ROUTER=192.168.2.1" not in nm:
+    fail("netmode：主路由默认地址不是 192.168.2.1")
+if "DEFAULT_LAN_BYPASS=192.168.2.10" not in nm:
+    fail("netmode：旁路由默认地址不是 192.168.2.10")
+if "[ -t 0 ] || return 0" in nm:
+    fail("netmode：need_yes 又在非 TTY 时静默放行，无确认就会改网络")
+if "NETMODE_YES=1" not in nm:
+    fail("netmode：缺少 NETMODE_YES 自动化约定")
+status_fn = re.search(r"(?ms)^cmd_status\(\) \{.*?^\}", nm)
+if not status_fn or "return 0" not in status_fn.group(0):
+    fail("netmode：cmd_status 没有显式 return 0，LuCI 会把只读状态页判为失败")
+dhcp_off = re.search(r"(?ms)off\)(.*?);;", nm)
+if not dhcp_off or "ra='disabled'" not in dhcp_off.group(1) or "dhcpv6='disabled'" not in dhcp_off.group(1):
+    fail("netmode：dhcp off 没有同时关 RA/DHCPv6，客户端仍会拿到 IPv6 网关")
+
+tuning = read(kit / "files/overlay/etc/uci-defaults/99-h28k-tuning")
+for verb, expect in (("bypass", "192.168.2.10"), ("router", "192.168.2.1")):
+    m = re.search(r"luci\.netmode_%s\.command='([^']*)'" % verb, tuning)
+    if not m:
+        fail(f"99-h28k-tuning：没有注册 netmode_{verb} 命令")
+        continue
+    if "NETMODE_YES=1" not in m.group(1):
+        fail(f"99-h28k-tuning：netmode_{verb} 命令缺少 NETMODE_YES=1，在 LuCI 里会被拒绝执行")
+    name = re.search(r"luci\.netmode_%s\.name='([^']*)'" % verb, tuning)
+    if name and expect not in name.group(1):
+        fail(f"99-h28k-tuning：netmode_{verb} 按钮名没有写明目标地址 {expect}")
+ok("netmode 默认地址 / 非交互确认 / 命令注册检查完成")
 
 if errors:
     print(f"[audit] {len(errors)} 项失败，停止构建", file=sys.stderr)

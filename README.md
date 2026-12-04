@@ -137,25 +137,32 @@ hinlink,h28k)
 命令行同样可用（向导页面就是调这些）：
 
 ```sh
-netmode status
-netmode detect                 # 探测上级网关
-netmode setup bypass 192.168.2.254 192.168.2.1
+netmode status                 # 标记模式 / 实际模式 / 网口 / WG / 备份状态
+netmode detect                 # 探测上级网关（向导预填用）
+netmode setup bypass 192.168.2.254 192.168.2.10
 netmode setup dhcp 192.168.2.1
 netmode setup pppoe 宽带账号 宽带密码 192.168.2.1
-netmode router                 # 只恢复主路由默认（WAN DHCP）
+netmode bypass 192.168.2.254 192.168.2.10   # 直接切旁路由（默认本机 192.168.2.10）
+netmode router                 # 切回主路由（默认本机 192.168.2.1，WAN DHCP）
 netmode lanip 192.168.1.2      # 只改 IP
-netmode dhcp off               # 只关 DHCP
-netmode restore                # 回到第一次改网络配置之前（失联自救）
+netmode dhcp off               # 关 DHCP（同时关 IPv4/IPv6 分配）
+netmode backups                # 列出历史快照
+netmode restore [时间戳]       # 回滚到某次快照；不带参数回滚到最初状态（失联自救）
 ```
 
-每次真正改配置前，`netmode` 会把 `network` / `dhcp` / `firewall` / `netmode` 备份到 `/etc/netmode-backup`（只备份第一次，后续改动不会覆盖原始值）。改错 IP、旁路由切过去连不上时，SSH 进去执行 `netmode restore` 就能回滚；LuCI「系统 → 自定义命令」里也预置了「④ 恢复上次备份」。
+**默认地址固定为：主路由 `192.168.2.1`、旁路由 `192.168.2.10`。** 所以切模式会换 IP，切完请用新地址访问后台；LuCI 里的两个一键按钮名字里写明了目标地址。
+
+每次真正改配置前，`netmode` 会把 `network` / `dhcp` / `firewall` / `netmode` 备份到 `/etc/netmode-backup`（第一次的原始值单独保存，之后每次改动再存一份带时间戳的快照，保留最近 5 份）。改错 IP、旁路由切过去连不上时，SSH 进去执行 `netmode restore` 就能回滚；LuCI「系统 → 自定义命令」里也预置了「④ 恢复上次备份」。
+
+脚本改网络前默认要确认。非交互环境（LuCI 命令按钮、脚本、cron）必须在前面加 `NETMODE_YES=1`，否则直接拒绝执行，避免"以为有确认、其实没有"。
 
 典型旁路由接法（主路由同网段）：
 
 1. 主路由（例如 `192.168.2.254`）保持拨号/上网不变；
-2. H28K 用网线接到主路由的交换机侧，后台地址仍是 `192.168.2.1`；
-3. 向导里选「配置为旁路由」，填主路由 IP，应用；
-4. 把主路由 DHCP 下发的网关/DNS 改成 `192.168.2.1`，或只改需要走它的终端。
+2. H28K 用网线接到主路由的交换机侧；
+3. 向导里选「配置为旁路由」，填主路由 IP，应用 —— 本机地址会变成 `192.168.2.10`；
+4. 把主路由 DHCP 下发的网关/DNS 改成 `192.168.2.10`，或只改需要走它的终端；
+5. 后台改用 `http://192.168.2.10` 访问；想回主路由就点「② 恢复主路由」，地址回到 `192.168.2.1`。
 
 ## WireGuard（内置服务端）
 

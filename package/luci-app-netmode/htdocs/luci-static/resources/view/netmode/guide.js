@@ -7,6 +7,11 @@
 
 var SCRIPT = '/usr/bin/netmode';
 
+/* 与 /usr/bin/netmode 保持一致 */
+var DEFAULT_LAN_ROUTER = '192.168.2.1';
+var DEFAULT_LAN_BYPASS = '192.168.2.10';
+var DEFAULT_UPSTREAM   = '192.168.2.254';
+
 var CSS = [
 	'.netmode-wizard .netmode-grid{display:flex;gap:16px;flex-wrap:wrap;margin:18px 0}',
 	'.netmode-card{flex:1 1 210px;min-width:200px;border-radius:10px;padding:22px 18px;color:#fff;cursor:pointer;',
@@ -29,24 +34,41 @@ var CSS = [
 
 var CARDS = [
 	{ kind: 'pppoe', cls: 'netmode-red', title: '宽带拨号连接',
-	  desc: '用宽带账号密码拨号，本机做主路由（NAT + DHCP）' },
+	  desc: '用宽带账号密码拨号，本机做主路由（默认 LAN ' + DEFAULT_LAN_ROUTER + '，NAT + DHCP）' },
 	{ kind: 'dhcp', cls: 'netmode-green', title: '连接现有路由器',
-	  desc: 'WAN 口自动获取 IP，本机做主路由（NAT + DHCP）' },
+	  desc: 'WAN 口自动获取 IP，本机做主路由（默认 LAN ' + DEFAULT_LAN_ROUTER + '，NAT + DHCP）' },
 	{ kind: 'bypass', cls: 'netmode-blue', title: '配置为旁路由',
-	  desc: '网关与 DNS 指向主路由，本机只做网关、不发 DHCP' }
+	  desc: '本机默认 ' + DEFAULT_LAN_BYPASS + '，关 DHCP，网关/DNS 指主路由，LAN 做 NAT 借道' }
 ];
 
 function run(args) {
 	return fs.exec(SCRIPT, args).then(function(res) {
-		return ((res && res.stdout) || '').trim();
+		var out = ((res && res.stdout) || '').trim();
+		if (res && typeof res.code === 'number' && res.code !== 0)
+			throw new Error(((res && res.stderr) || '').trim() || out || ('netmode 退出码 ' + res.code));
+		return out;
 	});
 }
 
 function ipv4ok(s) {
 	var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s || '');
 	return !!(m && [ m[1], m[2], m[3], m[4] ].every(function(x) {
-		return +x >= 0 && +x <= 255;
+		var n = +x;
+		return n >= 0 && n <= 255;
 	}));
+}
+
+/* 主机地址：排除 0/255 末段、环回等（与后端 is_host_ipv4 大致对齐） */
+function hostIpv4ok(s) {
+	if (!ipv4ok(s)) return false;
+	if (s === '0.0.0.0' || s === '255.255.255.255') return false;
+	if (s.indexOf('127.') === 0) return false;
+	var parts = s.split('.');
+	var last = +parts[3];
+	if (last < 1 || last > 254) return false;
+	var first = +parts[0];
+	if (first >= 224 && first <= 239) return false;
+	return true;
 }
 
 function notify(msg, type) {
@@ -55,10 +77,8 @@ function notify(msg, type) {
 
 function field(label, input, desc) {
 	var kids = [ input ];
-
 	if (desc)
 		kids.push(E('div', { 'class': 'cbi-value-description' }, desc));
-
 	return E('div', { 'class': 'cbi-value' }, [
 		E('label', { 'class': 'cbi-value-title' }, label),
 		E('div', { 'class': 'cbi-value-field' }, kids)
@@ -75,7 +95,7 @@ function textInput(value, placeholder) {
 return view.extend({
 	load: function() {
 		return Promise.all([
-			uci.load('netmode'),
+			uci.load('netmode').catch(function() { return null; }),
 			uci.load('network'),
 			uci.load('dhcp'),
 			run([ 'status' ]).catch(function(err) { return err.message || String(err); }),
@@ -87,47 +107,47 @@ return view.extend({
 		this.status = res[3] || '';
 		this.detect = (res[4] || '').trim();
 		this.mode = uci.get('netmode', 'mode', 'mode') || 'router';
-		this.upstream = uci.get('netmode', 'mode', 'upstream') || this.detect || '192.168.2.254';
-		this.lanip = uci.get('network', 'lan', 'ipaddr') || '192.168.2.1';
-		this.lanDev = uci.get('network', 'lan', 'device') ||
-			uci.get('network', 'lan', 'ifname') || 'LAN';
+		this.upstream = uci.get('netmode', 'mode', 'upstream') || this.detect || DEFAULT_UPSTREAM;
+		this.lanip = uci.get('network', 'lan', 'ipaddr') || DEFAULT_LAN_ROUTER;
 		this.wanDev = uci.get('network', 'wan', 'device') ||
 			uci.get('network', 'wan', 'ifname') || 'WAN';
 		this.lastOut = '';
 
+		/* 旁路由参数页预填：本机用 .10；若当前已是旁路由则保留现址 */
+		this.bypassLanDefault = (this.mode === 'bypass' && this.lanip)
+			? this.lanip
+			: DEFAULT_LAN_BYPASS;
+		/* 主路由参数页预填：默认 .1；已在主路由则保留现址 */
+		this.routerLanDefault = (this.mode === 'router' && this.lanip)
+			? this.lanip
+			: DEFAULT_LAN_ROUTER;
+
 		var root = E('div', { 'class': 'cbi-map netmode-wizard' });
 		this.root = root;
 		this.paint('welcome');
-
 		return root;
 	},
 
 	paint: function(step, kind) {
 		var root = this.root;
-
 		while (root.firstChild)
 			root.removeChild(root.firstChild);
-
 		root.appendChild(E('style', {}, CSS));
-
-		if (step == 'welcome') {
+		if (step == 'welcome')
 			root.appendChild(this.viewWelcome());
-		} else if (step == 'params') {
+		else if (step == 'params')
 			root.appendChild(this.viewParams(kind));
-		} else {
+		else
 			root.appendChild(this.viewDone(kind));
-		}
 	},
 
 	stepsBar: function(active) {
 		var names = [ '1 选择联网方式', '2 填写参数', '3 完成' ];
 		var bar = E('div', { 'class': 'netmode-steps' });
-
 		for (var i = 0; i < names.length; i++)
 			bar.appendChild(E('span', {
 				'class': 'netmode-step' + (i + 1 == active ? ' on' : '')
 			}, _(names[i])));
-
 		return bar;
 	},
 
@@ -153,7 +173,9 @@ return view.extend({
 				'，LAN ' + self.lanip),
 			grid,
 			E('div', { 'class': 'netmode-note' },
-				_('不确定选哪个：光猫要拨号就用「宽带拨号」；已有主路由、这台当二级路由用「连接现有路由器」；想让这台专门做网关/科学上网、由主路由发 DHCP，就用「配置为旁路由」。')),
+				_('不确定选哪个：光猫要拨号用「宽带拨号」；已有主路由、这台当二级路由用「连接现有路由器」；') +
+				_('想让这台专门做网关/代理、由主路由发 DHCP，用「旁路由」（默认本机 ') +
+				DEFAULT_LAN_BYPASS + _('）。')),
 			E('h3', {}, _('当前状态')),
 			E('div', { 'class': 'netmode-pre' }, self.status)
 		]);
@@ -164,60 +186,71 @@ return view.extend({
 		var body = [], argsHint;
 
 		if (kind == 'bypass') {
-			var upInput = textInput(self.upstream, '192.168.2.254');
-			var ipInput = textInput(self.lanip, '192.168.2.1');
+			var upInput = textInput(self.upstream || self.detect || DEFAULT_UPSTREAM, DEFAULT_UPSTREAM);
+			var ipInput = textInput(self.bypassLanDefault, DEFAULT_LAN_BYPASS);
 
 			body.push(field(_('主路由地址'), upInput,
-				_('主路由的 LAN IP。旁路由模式下，本机 LAN 网关与 DNS 都指向它。')));
+				_('主路由的 LAN IP。旁路由模式下，本机网关与 DNS 都指向它。')));
 			body.push(field(_('本机地址'), ipInput,
-				_('要和主路由同网段，且不要和主路由/其它设备冲突。')));
+				_('默认 ') + DEFAULT_LAN_BYPASS +
+				_('，与主路由同网段，且不要和主路由/其它设备冲突。')));
 
-			argsHint = _('应用后本机 DHCP 会关闭；请在主路由的 DHCP 设置里，把下发的网关和 DNS 改成这台机器的地址。');
+			argsHint = _('应用后：本机 DHCP 关闭，WAN 禁用，LAN 开启 masq（回程经本机）。') +
+				_('请在主路由 DHCP 里把网关/DNS 改成这台机器的地址，或只改需要走它的终端。');
+
 			self._apply = function() {
-				var up = (upInput.value || '').trim(), ip = (ipInput.value || '').trim();
+				var up = (upInput.value || '').trim(),
+				    ip = (ipInput.value || '').trim() || DEFAULT_LAN_BYPASS;
 
-				if (!ipv4ok(up)) { notify(_('主路由地址不是合法的 IPv4'), 'error'); return; }
-				if (!ipv4ok(ip)) { notify(_('本机地址不是合法的 IPv4'), 'error'); return; }
-				if (!confirm(_('将把本机配为旁路由（网关/DNS → ') + up + _('），继续？'))) return;
+				if (!hostIpv4ok(up)) { notify(_('主路由地址不是可用的 IPv4'), 'error'); return; }
+				if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
+				if (up === ip) { notify(_('主路由地址不能与本机相同'), 'error'); return; }
+				if (!confirm(_('将把本机配为旁路由（') + ip + _('，上游 ') + up + _('），继续？'))) return;
 
-				return self.apply([ 'setup', 'bypass', up, ip ], kind, ip != self.lanip);
+				return self.apply([ 'setup', 'bypass', up, ip ], kind, ip !== self.lanip);
 			};
 		} else if (kind == 'dhcp') {
-			var dIp = textInput(self.lanip, '192.168.2.1');
+			var dIp = textInput(self.routerLanDefault, DEFAULT_LAN_ROUTER);
 
 			body.push(field(_('本机地址'), dIp,
-				_('本机 LAN 地址，默认 192.168.2.1。')));
-			argsHint = _('WAN 口（') + self.wanDev + _('）会从上级路由自动获取 IP，本机开 DHCP 与 NAT。上级路由的 LAN 网段不要和本机地址冲突。');
+				_('本机 LAN 地址，默认 ') + DEFAULT_LAN_ROUTER + _('。')));
+
+			argsHint = _('WAN 口（') + self.wanDev +
+				_('）从上级自动获取 IP，本机开 DHCP 与 NAT（LAN masq=0，WAN masq=1）。') +
+				_('上级路由 LAN 网段不要和本机冲突。');
+
 			self._apply = function() {
-				var ip = (dIp.value || '').trim();
-
-				if (!ipv4ok(ip)) { notify(_('本机地址不是合法的 IPv4'), 'error'); return; }
-				if (!confirm(_('将本机设为主路由（WAN 自动获取 + DHCP/NAT），继续？'))) return;
-
-				return self.apply([ 'setup', 'dhcp', ip ], kind, ip != self.lanip);
+				var ip = (dIp.value || '').trim() || DEFAULT_LAN_ROUTER;
+				if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
+				if (!confirm(_('将本机设为主路由（WAN 自动获取 + DHCP/NAT，LAN ') + ip + _('），继续？'))) return;
+				return self.apply([ 'setup', 'dhcp', ip ], kind, ip !== self.lanip);
 			};
 		} else {
+			/* pppoe */
 			var userInput = textInput('', _('宽带账号'));
 			var passInput = E('input', {
 				'type': 'password', 'class': 'cbi-input-text',
 				'placeholder': _('宽带密码'), 'style': 'width:16em'
 			});
-			var pIp = textInput(self.lanip, '192.168.2.1');
+			var pIp = textInput(self.routerLanDefault, DEFAULT_LAN_ROUTER);
 
 			body.push(field(_('宽带账号'), userInput));
 			body.push(field(_('宽带密码'), passInput));
 			body.push(field(_('本机地址'), pIp,
-				_('本机 LAN 地址，默认 192.168.2.1。')));
-			argsHint = _('光猫桥接时选这个：WAN 口（') + self.wanDev + _('）用 PPPoE 拨号，本机开 DHCP 与 NAT。');
+				_('本机 LAN 地址，默认 ') + DEFAULT_LAN_ROUTER + _('。')));
+
+			argsHint = _('光猫桥接时选这个：WAN（') + self.wanDev +
+				_('）PPPoE 拨号，本机开 DHCP 与 NAT。');
+
 			self._apply = function() {
-				var u = (userInput.value || '').trim(), p = passInput.value || '';
-				var ip = (pIp.value || '').trim();
+				var u = (userInput.value || '').trim(),
+				    p = passInput.value || '',
+				    ip = (pIp.value || '').trim() || DEFAULT_LAN_ROUTER;
 
 				if (!u || !p) { notify(_('宽带账号和密码都要填'), 'error'); return; }
-				if (!ipv4ok(ip)) { notify(_('本机地址不是合法的 IPv4'), 'error'); return; }
-				if (!confirm(_('将用账号 ') + u + _(' 拨号，继续？'))) return;
-
-				return self.apply([ 'setup', 'pppoe', u, p, ip ], kind, ip != self.lanip);
+				if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
+				if (!confirm(_('将用账号 ') + u + _(' 拨号（LAN ') + ip + _('），继续？'))) return;
+				return self.apply([ 'setup', 'pppoe', u, p, ip ], kind, ip !== self.lanip);
 			};
 		}
 
@@ -245,24 +278,36 @@ return view.extend({
 
 	apply: function(args, kind, ipChanged) {
 		var self = this;
-		var btnLabel = _('正在应用，网络会短暂中断…');
-
-		notify(btnLabel);
+		notify(_('正在应用，网络会短暂中断…'));
 
 		return run(args).then(function(out) {
 			self.lastOut = out || _('已应用');
-			self.lanip = args[args.length - 1] || self.lanip;
+
+			/* 从参数里取出最终本机 IP */
+			if (kind === 'bypass')
+				self.lanip = args[3] || DEFAULT_LAN_BYPASS;
+			else if (kind === 'dhcp')
+				self.lanip = args[2] || DEFAULT_LAN_ROUTER;
+			else if (kind === 'pppoe')
+				self.lanip = args[4] || DEFAULT_LAN_ROUTER;
+
 			self.mode = (kind == 'bypass') ? 'bypass' : 'router';
 			self.paint('done', kind);
 
 			if (ipChanged) {
 				notify(_('本机地址已改变，请用新地址重新访问'), 'warning');
 				window.setTimeout(function() {
-					location.href = 'http://' + self.lanip + '/';
+					var proto = (location.protocol === 'https:') ? 'https://' : 'http://',
+					    port = location.port ? (':' + location.port) : '';
+					location.href = proto + self.lanip + port + '/';
 				}, 6000);
 			}
 		}).catch(function(err) {
-			notify(_('应用失败：') + (err.message || err), 'error');
+			/* 切换瞬间 RPC 可能先断，实际配置可能已生效 */
+			var msg = _('应用失败：') + (err.message || err);
+			if (ipChanged)
+				msg += _('（若网络已完成切换，请直接用新地址访问）');
+			notify(msg, 'error');
 		});
 	},
 
@@ -272,10 +317,12 @@ return view.extend({
 		var next;
 
 		if (kind == 'bypass') {
-			next = _('下一步：在主路由的 DHCP 设置里，把下发的「网关」和「DNS」改成 ') + self.lanip +
-				_('（或只改需要走这台设备的终端）。之后终端会自动经本机出海。');
+			next = _('下一步：在主路由的 DHCP 设置里，把下发的「网关」和「DNS」改成 ') +
+				self.lanip +
+				_('（或只改需要走这台设备的终端）。防火墙已设 LAN masq，回程经本机。');
 		} else {
-			next = _('下一步：把光猫/上级设备的网线接在 WAN 口（') + self.wanDev + _('），终端连 LAN 口即可上网。');
+			next = _('下一步：把光猫/上级设备的网线接在 WAN 口（') + self.wanDev +
+				_('），终端连 LAN 口即可上网。');
 		}
 
 		var btnHome = E('a', {
