@@ -5,6 +5,10 @@
 # （sysupgrade 默认保留 /etc/config），旧按钮的 command 里没有 NETMODE_YES=1，
 # 新版 netmode 在非交互环境会直接拒绝执行，按钮就"点了没反应"。放到 init 里每次
 # 开机重写一遍，新旧设备行为一致。
+#
+# 命令用 --yes 而不是 "NETMODE_YES=1 cmd"：luci-app-commands 会按 shell 规则拆词再
+# 给含 "=" 的参数补单引号（'NETMODE_YES=1' /usr/bin/netmode），dash 会把引号里的
+# 赋值当命令名执行，按钮直接报 not found。用 --yes 参数所有 token 都是安全字符。
 
 START=19
 
@@ -15,11 +19,11 @@ start() {
 
 	uci -q set luci.netmode_bypass='command'
 	uci -q set luci.netmode_bypass.name='① 切换为旁路由（本机→192.168.2.10，关 DHCP，网关→192.168.2.254）'
-	uci -q set luci.netmode_bypass.command='NETMODE_YES=1 /usr/bin/netmode bypass'
+	uci -q set luci.netmode_bypass.command='/usr/bin/netmode --yes bypass'
 
 	uci -q set luci.netmode_router='command'
 	uci -q set luci.netmode_router.name='② 恢复主路由（本机→192.168.2.1，开 DHCP/WAN）'
-	uci -q set luci.netmode_router.command='NETMODE_YES=1 /usr/bin/netmode router'
+	uci -q set luci.netmode_router.command='/usr/bin/netmode --yes router'
 
 	uci -q set luci.netmode_status='command'
 	uci -q set luci.netmode_status.name='③ 查看当前模式/网口状态（只读）'

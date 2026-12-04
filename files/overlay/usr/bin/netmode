@@ -18,7 +18,8 @@
 #   NETMODE_YES=1          跳过交互确认（LuCI / setup 自动设置）
 #   NETMODE_KEEP_LANIP=1   router 时不强制改回 192.168.2.1
 
-. /lib/functions.sh 2>/dev/null
+# /lib/functions.sh 缺失时不要让整个脚本静默退出（dash 对 . 失败会 exit 2）
+[ -f /lib/functions.sh ] && . /lib/functions.sh
 
 CONF=netmode
 DEFAULT_LAN_ROUTER=192.168.2.1
@@ -59,7 +60,7 @@ is_ipv4() {
 		if (NF != 4) exit 1
 		for (i = 1; i <= 4; i++) {
 			# 必须纯十进制：拒绝 010 这种前导零（inet_pton 会报错，inet_aton 会当八进制）
-			if ($i !~ /^[0-9]+$/ || $i ~ /^0./ || $i+0 > 255) exit 1
+			if ($i !~ /^[0-9]+$/ || $i ~ /^0[0-9]/ || $i+0 > 255) exit 1
 		}
 		exit 0
 	}'
@@ -88,6 +89,22 @@ is_pppoe_pass() {
 	printf '%s' "$1" | grep -Eq '^[[:print:]]+$' || return 1
 	printf '%s' "$1" | grep -q '[[:cntrl:]]' && return 1
 	return 0
+}
+
+# 掩码必须是连续掩码（255.255.255.192 这种），否则按位数算前缀没有意义
+is_valid_mask() {
+	awk -v m="$1" 'BEGIN {
+		n = split(m, M, ".")
+		if (n != 4) exit 1
+		mv = 0
+		for (i = 1; i <= 4; i++) {
+			if (M[i] !~ /^[0-9]+$/ || M[i]+0 > 255) exit 1
+			mv = mv * 256 + M[i]
+		}
+		for (k = 0; k <= 32; k++)
+			if (mv == 4294967295 - (2 ^ (32 - k) - 1)) exit 0
+		exit 1
+	}'
 }
 
 same_subnet() {
@@ -392,6 +409,7 @@ resolve_bypass_lan() {
 	fi
 	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
 	mask=$(lan_mask)
+	is_valid_mask "$mask" || die "LAN 掩码不是连续掩码（$mask），请先在 network 里修正"
 	same_subnet "$up" "$ip" "$mask" \
 		|| die "本机地址 $ip 与主路由 $up 不在同一网段（掩码 $mask）"
 	[ "$ip" = "$up" ] && die "本机地址不能与主路由相同: $ip"
@@ -646,6 +664,15 @@ cmd_setup() {
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
+
+# LuCI「自定义命令」按 shell 规则拆词后会给含 "=" 的参数补引号，
+# 'NETMODE_YES=1' 会被当成命令名执行失败；所以这里额外支持 --yes/-y 开关。
+while :; do
+	case "${1:-}" in
+		-y|--yes) NETMODE_YES=1; export NETMODE_YES; shift ;;
+		*) break ;;
+	esac
+done
 
 case "${1:-}" in
 	status)  cmd_status ;;

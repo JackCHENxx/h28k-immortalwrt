@@ -72,6 +72,32 @@ function hostIpv4ok(s) {
 	return true;
 }
 
+/* 掩码 → 前缀位；非连续掩码返回 -1（交给后端报错，前端不拦） */
+function maskPrefix(m) {
+	var parts = (m || '').split('.'), val = 0;
+	if (parts.length !== 4) return -1;
+	for (var i = 0; i < 4; i++) {
+		if (!/^\d+$/.test(parts[i]) || +parts[i] > 255) return -1;
+		val = val * 256 + (+parts[i]);
+	}
+	for (var k = 0; k <= 32; k++)
+		if (val === 4294967295 - (Math.pow(2, 32 - k) - 1)) return k;
+	return -1;
+}
+
+function ipToInt(s) {
+	var p = (s || '').split('.'), v = 0;
+	for (var i = 0; i < 4; i++) v = v * 256 + (+p[i]);
+	return v;
+}
+
+function sameSubnet(a, b, mask) {
+	var prefix = maskPrefix(mask);
+	if (prefix < 0) return true;
+	var base = Math.pow(2, 32 - prefix);
+	return Math.floor(ipToInt(a) / base) === Math.floor(ipToInt(b) / base);
+}
+
 function notify(msg, type) {
 	ui.addNotification(null, E('p', {}, msg), type || 'info');
 }
@@ -110,6 +136,7 @@ return view.extend({
 		this.mode = uci.get('netmode', 'mode', 'mode') || 'router';
 		this.upstream = uci.get('netmode', 'mode', 'upstream') || this.detect || DEFAULT_UPSTREAM;
 		this.lanip = uci.get('network', 'lan', 'ipaddr') || DEFAULT_LAN_ROUTER;
+		this.lanMask = uci.get('network', 'lan', 'netmask') || '255.255.255.0';
 		this.wanDev = uci.get('network', 'wan', 'device') ||
 			uci.get('network', 'wan', 'ifname') || 'WAN';
 		this.lastOut = '';
@@ -206,6 +233,10 @@ return view.extend({
 				if (!hostIpv4ok(up)) { notify(_('主路由地址不是可用的 IPv4'), 'error'); return; }
 				if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
 				if (up === ip) { notify(_('主路由地址不能与本机相同'), 'error'); return; }
+				if (!sameSubnet(up, ip, self.lanMask)) {
+					notify(_('主路由与本机地址不在同一网段（掩码 ') + self.lanMask + _('），旁路由不能这样接'), 'error');
+					return;
+				}
 				if (!confirm(_('将把本机配为旁路由（') + ip + _('，上游 ') + up + _('），继续？'))) return;
 
 				return self.apply([ 'setup', 'bypass', up, ip ], kind, ip !== self.lanip);

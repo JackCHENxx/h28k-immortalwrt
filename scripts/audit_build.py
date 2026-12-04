@@ -177,6 +177,8 @@ if "[ -t 0 ] || return 0" in nm:
     fail("netmode：need_yes 又在非 TTY 时静默放行，无确认就会改网络")
 if "NETMODE_YES=1" not in nm:
     fail("netmode：缺少 NETMODE_YES 自动化约定")
+if "-y|--yes)" not in nm:
+    fail("netmode：缺少 --yes 参数支持（LuCI 一键命令依赖它）")
 status_fn = re.search(r"(?ms)^cmd_status\(\) \{.*?^\}", nm)
 if not status_fn or "return 0" not in status_fn.group(0):
     fail("netmode：cmd_status 没有显式 return 0，LuCI 会把只读状态页判为失败")
@@ -192,7 +194,7 @@ if "sync_dhcp_pool" not in nm:
     fail("netmode：缺 DHCP 池按掩码重算（/25 及更小掩码会溢出子网）")
 if nm.count("sync_dhcp_pool") < 5:
     fail("netmode：sync_dhcp_pool 没有接到 lanip/router/setup/dhcp on 上")
-if "$i ~ /^0./" not in nm:
+if "/^0[0-9]/" not in nm:
     fail("netmode：is_ipv4 没拒绝前导零（192.168.2.010 会导致 LAN 起不来）")
 
 # LuCI 一键命令：每次开机由 init 脚本刷新（uci-defaults 只在首次开机跑，升级会漏）
@@ -205,8 +207,10 @@ else:
         m = re.search(r"luci\.netmode_%s\.command='([^']*)'" % verb, text)
         if not m:
             fail(f"netmode-luci-cmds：没有注册 netmode_{verb}")
-        elif "NETMODE_YES=1" not in m.group(1):
-            fail(f"netmode-luci-cmds：netmode_{verb} 缺 NETMODE_YES=1，LuCI 里会被拒绝执行")
+        elif "--yes" not in m.group(1):
+            # 必须是 --yes：luci-app-commands 会给含 "=" 的参数补单引号，
+            # 'NETMODE_YES=1' 会被 dash 当命令名，按钮直接 not found
+            fail(f"netmode-luci-cmds：netmode_{verb} 没有用 --yes，LuCI 里会执行失败")
         n = re.search(r"luci\.netmode_%s\.name='([^']*)'" % verb, text)
         if n and expect not in n.group(1):
             fail(f"netmode-luci-cmds：netmode_{verb} 按钮名没有写明目标地址 {expect}")
