@@ -52,9 +52,10 @@ function run(args) {
 
 function ipv4ok(s) {
 	var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s || '');
+	/* 拒绝前导零：192.168.2.010 在 netifd 里会失败或被当八进制 */
 	return !!(m && [ m[1], m[2], m[3], m[4] ].every(function(x) {
 		var n = +x;
-		return n >= 0 && n <= 255;
+		return n >= 0 && n <= 255 && String(n) === x;
 	}));
 }
 

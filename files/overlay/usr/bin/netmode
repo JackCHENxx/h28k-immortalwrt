@@ -55,10 +55,12 @@ need_yes() {
 
 is_ipv4() {
 	[ -n "$1" ] || return 1
-	echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
-	echo "$1" | awk -F. '{
-		for (i = 1; i <= 4; i++)
-			if ($i+0 > 255 || $i !~ /^[0-9]+$/) exit 1
+	printf '%s\n' "$1" | awk -F. '{
+		if (NF != 4) exit 1
+		for (i = 1; i <= 4; i++) {
+			# 必须纯十进制：拒绝 010 这种前导零（inet_pton 会报错，inet_aton 会当八进制）
+			if ($i !~ /^[0-9]+$/ || $i ~ /^0./ || $i+0 > 255) exit 1
+		}
 		exit 0
 	}'
 }
@@ -388,6 +390,7 @@ cmd_bypass() {
 	need_yes "切换为旁路由？（本机 $ip，上游 $up，关 DHCP）" || exit 1
 	backup_once
 
+	uci -q set network.lan.proto='static'
 	uci -q set network.lan.ipaddr="$ip"
 	set_mode_marker bypass "$up"
 
@@ -436,15 +439,20 @@ cmd_router() {
 	need_yes "恢复为主路由？（本机 $ip，开 DHCP/WAN）" || exit 1
 	backup_once
 
+	uci -q set network.lan.proto='static'
 	uci -q set network.lan.ipaddr="$ip"
 	set_mode_marker router
 	set_router_lan_firewall
 	enable_wan
-	if [ "$(uci -q get network.wan.proto 2>/dev/null)" != "pppoe" ]; then
-		uci -q set network.wan.proto='dhcp'
-		uci -q delete network.wan.username 2>/dev/null
-		uci -q delete network.wan.password 2>/dev/null
-	fi
+	# 只把"没配过"的 WAN 拉成 DHCP；pppoe / static 保持用户原配置，不销毁
+	case "$(uci -q get network.wan.proto 2>/dev/null)" in
+		pppoe|static) : ;;
+		*)
+			uci -q set network.wan.proto='dhcp'
+			uci -q delete network.wan.username 2>/dev/null
+			uci -q delete network.wan.password 2>/dev/null
+			;;
+	esac
 
 	commit_all
 	if ! reload_all; then
@@ -462,6 +470,7 @@ cmd_lanip() {
 	is_host_ipv4 "$1" || die "$1 不是可用的主机 IPv4 地址"
 	need_yes "将本机 LAN IP 改为 $1？" || exit 1
 	backup_once
+	uci -q set network.lan.proto='static'
 	uci -q set network.lan.ipaddr="$1"
 	uci -q commit network
 	/etc/init.d/network reload >/dev/null 2>&1 || true
@@ -524,6 +533,7 @@ cmd_setup() {
 			ip="${2:-$DEFAULT_LAN_ROUTER}"
 			is_host_ipv4 "$ip" || die "本机地址不合法"
 			backup_once
+			uci -q set network.lan.proto='static'
 			uci -q set network.lan.ipaddr="$ip"
 			ensure_conf
 			set_mode_marker router
@@ -547,6 +557,7 @@ cmd_setup() {
 			is_pppoe_pass "$pass" || die "宽带密码含控制字符或过长"
 			is_host_ipv4 "$ip" || die "本机地址不合法"
 			backup_once
+			uci -q set network.lan.proto='static'
 			uci -q set network.lan.ipaddr="$ip"
 			ensure_conf
 			set_mode_marker router

@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# 每次开机把 LuCI「系统 → 自定义命令」里的 netmode 按钮刷新到最新形式。
+#
+# 为什么不用 uci-defaults：uci-defaults 只在首次开机跑一次。升级固件时若保留配置
+# （sysupgrade 默认保留 /etc/config），旧按钮的 command 里没有 NETMODE_YES=1，
+# 新版 netmode 在非交互环境会直接拒绝执行，按钮就"点了没反应"。放到 init 里每次
+# 开机重写一遍，新旧设备行为一致。
+
+START=19
+
+start() {
+	[ -x /usr/bin/netmode ] || return 0
+
+	touch /etc/config/luci
+
+	uci -q set luci.netmode_bypass='command'
+	uci -q set luci.netmode_bypass.name='① 切换为旁路由（本机→192.168.2.10，关 DHCP，网关→192.168.2.254）'
+	uci -q set luci.netmode_bypass.command='NETMODE_YES=1 /usr/bin/netmode bypass'
+
+	uci -q set luci.netmode_router='command'
+	uci -q set luci.netmode_router.name='② 恢复主路由（本机→192.168.2.1，开 DHCP/WAN）'
+	uci -q set luci.netmode_router.command='NETMODE_YES=1 /usr/bin/netmode router'
+
+	uci -q set luci.netmode_status='command'
+	uci -q set luci.netmode_status.name='③ 查看当前模式/网口状态（只读）'
+	uci -q set luci.netmode_status.command='/usr/bin/netmode status'
+
+	uci -q set luci.netmode_restore='command'
+	uci -q set luci.netmode_restore.name='④ 恢复上次备份（改错 IP 失联自救）'
+	uci -q set luci.netmode_restore.command='/usr/bin/netmode restore'
+
+	uci -q commit luci
+}

@@ -42,23 +42,13 @@ uci -q set netmode.mode='mode'
 uci -q set netmode.@mode[0].mode='router'
 uci -q set netmode.@mode[0].upstream='192.168.2.254'
 
-# 6) 在 LuCI「系统 → 自定义命令」里预置三个一键按钮（luci-app-commands）
-touch /etc/config/luci
-uci -q set luci.netmode_bypass='command'
-uci -q set luci.netmode_bypass.name='① 切换为旁路由（本机→192.168.2.10，关 DHCP，网关→192.168.2.254）'
-uci -q set luci.netmode_bypass.command='NETMODE_YES=1 /usr/bin/netmode bypass'
-
-uci -q set luci.netmode_router='command'
-uci -q set luci.netmode_router.name='② 恢复主路由（本机→192.168.2.1，开 DHCP/WAN）'
-uci -q set luci.netmode_router.command='NETMODE_YES=1 /usr/bin/netmode router'
-
-uci -q set luci.netmode_status='command'
-uci -q set luci.netmode_status.name='③ 查看当前模式/网口状态（只读）'
-uci -q set luci.netmode_status.command='/usr/bin/netmode status'
-
-uci -q set luci.netmode_restore='command'
-uci -q set luci.netmode_restore.name='④ 恢复上次备份（改错 IP 失联自救）'
-uci -q set luci.netmode_restore.command='/usr/bin/netmode restore'
+# 6) 在 LuCI「系统 → 自定义命令」里预置一键按钮（luci-app-commands）
+#    注册逻辑放在 /etc/init.d/netmode-luci-cmds，首次开机和以后每次开机都会刷新，
+#    这样升级固件保留配置时旧按钮也会被更新（不会出现"点了没反应"）。
+if [ -x /etc/init.d/netmode-luci-cmds ]; then
+	/etc/init.d/netmode-luci-cmds start >/dev/null 2>&1
+	/etc/init.d/netmode-luci-cmds enable >/dev/null 2>&1
+fi
 
 uci -q commit firewall
 uci -q commit system

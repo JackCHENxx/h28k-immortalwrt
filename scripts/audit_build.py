@@ -143,6 +143,7 @@ for path in [
     kit / "files/overlay/etc/init.d/openclash-firewall-guard",
     kit / "files/overlay/usr/bin/netmode",
     kit / "files/overlay/etc/uci-defaults/99-h28k-tuning",
+    kit / "files/overlay/etc/init.d/netmode-luci-cmds",
 ]:
     cmd = ["bash", "-n", str(path)] if path.suffix == ".sh" or path.name == "build.sh" else ["sh", "-n", str(path)]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -183,17 +184,38 @@ dhcp_off = re.search(r"(?ms)off\)(.*?);;", nm)
 if not dhcp_off or "ra='disabled'" not in dhcp_off.group(1) or "dhcpv6='disabled'" not in dhcp_off.group(1):
     fail("netmode：dhcp off 没有同时关 RA/DHCPv6，客户端仍会拿到 IPv6 网关")
 
+if "network.lan.proto='static'" not in nm:
+    fail("netmode：改 LAN 地址前没有先把 proto 设成 static，DHCP/客户端模式下会静默失效")
+if nm.count("uci -q set network.lan.proto='static'") < 4:
+    fail("netmode：bypass/router/lanip/setup 都应在改地址前设 proto=static")
+if "$i ~ /^0./" not in nm:
+    fail("netmode：is_ipv4 没拒绝前导零（192.168.2.010 会导致 LAN 起不来）")
+
+# LuCI 一键命令：每次开机由 init 脚本刷新（uci-defaults 只在首次开机跑，升级会漏）
+cmds = kit / "files/overlay/etc/init.d/netmode-luci-cmds"
+if not cmds.exists():
+    fail("缺 /etc/init.d/netmode-luci-cmds，升级保留配置后一键按钮会失效")
+else:
+    text = read(cmds)
+    for verb, expect in (("bypass", "192.168.2.10"), ("router", "192.168.2.1")):
+        m = re.search(r"luci\.netmode_%s\.command='([^']*)'" % verb, text)
+        if not m:
+            fail(f"netmode-luci-cmds：没有注册 netmode_{verb}")
+        elif "NETMODE_YES=1" not in m.group(1):
+            fail(f"netmode-luci-cmds：netmode_{verb} 缺 NETMODE_YES=1，LuCI 里会被拒绝执行")
+        n = re.search(r"luci\.netmode_%s\.name='([^']*)'" % verb, text)
+        if n and expect not in n.group(1):
+            fail(f"netmode-luci-cmds：netmode_{verb} 按钮名没有写明目标地址 {expect}")
+    if not cmds.stat().st_mode & 0o111:
+        fail("netmode-luci-cmds 没有执行权限")
+    rc = kit / "files/overlay/etc/rc.d/S19netmode-luci-cmds"
+    if not rc.is_symlink() or "netmode-luci-cmds" not in str(rc.resolve()):
+        fail("S19netmode-luci-cmds 没有正确启用")
+
 tuning = read(kit / "files/overlay/etc/uci-defaults/99-h28k-tuning")
-for verb, expect in (("bypass", "192.168.2.10"), ("router", "192.168.2.1")):
-    m = re.search(r"luci\.netmode_%s\.command='([^']*)'" % verb, tuning)
-    if not m:
-        fail(f"99-h28k-tuning：没有注册 netmode_{verb} 命令")
-        continue
-    if "NETMODE_YES=1" not in m.group(1):
-        fail(f"99-h28k-tuning：netmode_{verb} 命令缺少 NETMODE_YES=1，在 LuCI 里会被拒绝执行")
-    name = re.search(r"luci\.netmode_%s\.name='([^']*)'" % verb, tuning)
-    if name and expect not in name.group(1):
-        fail(f"99-h28k-tuning：netmode_{verb} 按钮名没有写明目标地址 {expect}")
+if "netmode-luci-cmds start" not in tuning:
+    fail("99-h28k-tuning 首次开机没有注册 LuCI 一键命令")
+
 ok("netmode 默认地址 / 非交互确认 / 命令注册检查完成")
 
 if errors:

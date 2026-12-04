@@ -69,6 +69,15 @@ debugfs -R "stat /usr/bin/netmode" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
 	|| fail "缺 /usr/bin/netmode"
 debugfs -R "stat /usr/bin/wgctl" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
 	|| fail "缺 /usr/bin/wgctl"
+debugfs -R "stat /etc/init.d/netmode-luci-cmds" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
+	|| fail "缺 netmode-luci-cmds 开机脚本（一键按钮不会随升级刷新）"
+debugfs -R "cat /usr/bin/netmode" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/netmode.txt" || true
+grep -q "DEFAULT_LAN_BYPASS=192.168.2.10" "$WORK/netmode.txt" \
+	|| fail "netmode：旁路由默认地址不是 192.168.2.10"
+grep -q "DEFAULT_LAN_ROUTER=192.168.2.1" "$WORK/netmode.txt" \
+	|| fail "netmode：主路由默认地址不是 192.168.2.1"
+grep -q "非交互环境请在命令前加 NETMODE_YES=1" "$WORK/netmode.txt" \
+	|| fail "netmode：非交互确认保护没有进镜像"
 debugfs -R "cat /usr/bin/wgctl" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/wgctl.txt" || true
 grep -q "DEFAULT_ADDR=10.0.0.1/24" "$WORK/wgctl.txt" \
 	|| fail "WireGuard 默认地址不是 10.0.0.1/24"
