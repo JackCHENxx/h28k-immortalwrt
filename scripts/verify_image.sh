@@ -91,11 +91,14 @@ if grep -q "ip addr" "$WORK/probe.txt"; then
 	fail "dhcp-probe.sh 会改接口地址，探测必须只读"
 fi
 grep -q "cmd_auto" "$WORK/netmode.txt" || fail "netmode：auto 子命令没进镜像"
-debugfs -R "stat /etc/init.d/netmode-auto" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
-	|| fail "缺 /etc/init.d/netmode-auto"
-if debugfs -R "stat /etc/rc.d/S99netmode-auto" "$WORK/rootfs.ext4" >/dev/null 2>&1; then
-	fail "netmode-auto 被默认启用（自动改网络必须默认关闭）"
-fi
+debugfs -R "cat /etc/init.d/netmode-auto" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/auto.txt" || true
+[ -s "$WORK/auto.txt" ] || fail "缺 /etc/init.d/netmode-auto"
+# 镜像构建时 overlay 里的 init 脚本会被统一 enable（S99 符号链接必然存在），
+# 所以"默认关闭"不能靠符号链接判断，只能靠脚本自己读 auto 开关提前 return。
+grep -q 'netmode.@mode\[0\].auto' "$WORK/auto.txt" \
+	|| fail "netmode-auto 没有检查 netmode.@mode[0].auto 开关（会自动改网络）"
+grep -q '|| return 0' "$WORK/auto.txt" \
+	|| fail "netmode-auto 的 auto 开关没有提前 return 0（默认会被执行）"
 debugfs -R "cat /usr/bin/wgctl" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/wgctl.txt" || true
 grep -q "DEFAULT_ADDR=10.0.0.1/24" "$WORK/wgctl.txt" \
 	|| fail "WireGuard 默认地址不是 10.0.0.1/24"
