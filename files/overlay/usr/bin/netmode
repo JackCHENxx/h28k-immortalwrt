@@ -773,6 +773,18 @@ addr_free() {
 	return 0
 }
 
+# 本机地址是否落在当前 DHCP 池里：池里的地址可能已经租给别的终端，
+# 切旁路由（关 DHCP）时继续用它会和那台终端撞车。
+pool_hit() {
+	local s l n
+	s=$(uci -q get dhcp.lan.start 2>/dev/null)
+	l=$(uci -q get dhcp.lan.limit 2>/dev/null)
+	case "$s" in ''|*[!0-9]*) return 1 ;; esac
+	case "$l" in ''|*[!0-9]*) return 1 ;; esac
+	n=${1##*.}
+	[ "$n" -ge "$s" ] && [ "$n" -lt $((s + l)) ]
+}
+
 # 旁路由需要换地址时挑一个：优先 .10，其次 .20/.30…，最后 .2 起
 pick_free_lan() {
 	local up="$1" mask="$2" cur="$3" base cand
@@ -891,7 +903,8 @@ cmd_auto() {
 		mode=bypass
 		up="$peer"
 		why="WAN 口没插线，LAN 口探测到 DHCP 服务器 $peer"
-		if [ -n "$cur" ] && [ "$cur" != "$up" ] && same_subnet "$cur" "$up" "$mask"; then
+		if [ -n "$cur" ] && [ "$cur" != "$up" ] && same_subnet "$cur" "$up" "$mask" \
+		   && { [ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] || ! pool_hit "$cur"; }; then
 			target="$cur"
 		else
 			target=$(pick_free_lan "$up" "$mask" "$cur")
