@@ -191,8 +191,9 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          # 只发布 squashfs；ext4 只是给 verify_image.sh 拆镜像用（debugfs 读不了 squashfs）
           imgs=(out/*-ext4-sysupgrade.img.gz)
-          [ "${#imgs[@]}" -gt 0 ] || { echo "没有找到 ext4 sysupgrade 镜像" >&2; exit 1; }
+          [ "${#imgs[@]}" -gt 0 ] || { echo "没有找到 ext4 sysupgrade 镜像（校验用）" >&2; exit 1; }
           for img in "${imgs[@]}"; do
             echo "== 校验 $img =="
             ./scripts/verify_image.sh "$img"
@@ -227,5 +228,23 @@ jobs:
               --title "ImmortalWrt H28K ${REL}" \
               --notes "自动构建（$(date -u +%Y-%m-%d)），设备 HINLINK H28K / RK3528，variant=${VARIANT}，上游 ${UPSTREAM_TAG}，fingerprint ${FINGERPRINT:0:12}"
           fi
+          # 只发 squashfs：ext4 变体容易让人刷错，且掉电更易写坏根文件系统
+          shopt -s nullglob
+          sq=(out/*-squashfs-sysupgrade.img.gz)
+          [ "${#sq[@]}" -gt 0 ] || { echo "没有找到 squashfs sysupgrade 镜像" >&2; exit 1; }
+
+          # 清掉以前发布过的 ext4 资产（含校验用的那份）
+          while read -r a; do
+            [ -n "$a" ] || continue
+            case "$a" in
+              *-ext4-sysupgrade.img.gz)
+                gh release delete-asset "$REL" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                echo "已删除历史 ext4 资产: $a" ;;
+            esac
+          done < <(gh release view "$REL" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+
+          # 校验和只覆盖真正发布出去的文件
+          ( cd out && sha256sum ./*-squashfs-sysupgrade.img.gz build-info.txt > sha256sums.txt )
+
           gh release upload "$REL" -R "$GITHUB_REPOSITORY" \
-            out/*.gz out/sha256sums.txt out/build-info.txt --clobber
+            "${sq[@]}" out/sha256sums.txt out/build-info.txt --clobber

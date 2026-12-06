@@ -66,6 +66,9 @@ VARIANT=experience CONFIG_SEED=config/h28k-experience.config ./build.sh  # 全�
 immortalwrt-rockchip-armv8-hinlink_h28k-squashfs-sysupgrade.img.gz
 ```
 
+**只发 squashfs 一个镜像。** 编译时还会生成 ext4 变体，但只用于 CI 里拆镜像自检
+（`debugfs` 读不了 squashfs），不上传 Release，免得刷错文件、也避免 ext4 可写根分区在掉电时写坏。
+
 这是一个自带 U-Boot 的完整卡镜像（U-Boot 落在 sector 64，32MiB 对齐），SD 卡和 eMMC 都能直接写。
 默认分区 kernel 64MB / rootfs **2GB**（8GB eMMC 留足余量，剩余空间可在 LuCI 里扩 overlay），
 LuCI 中文界面，**LAN 用 OpenWrt 官方默认 `192.168.1.1`**（DHCP 池 192.168.1.38–243，租期 24h）。
