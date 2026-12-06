@@ -83,12 +83,16 @@ debugfs -R "stat /usr/lib/netmode/dhcp-probe.sh" "$WORK/rootfs.ext4" >/dev/null 
 	|| fail "缺 /usr/lib/netmode/dhcp-probe.sh（netmode auto 无法探测 LAN 侧 DHCP）"
 debugfs -R "cat /usr/lib/netmode/dhcp-probe.sh" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/probe.txt" || true
 grep -q "serverid" "$WORK/probe.txt" || fail "dhcp-probe.sh 没有记录 serverid"
-grep -q "ip addr" "$WORK/probe.txt" && fail "dhcp-probe.sh 会改接口地址，探测必须只读"
+# 注意：本脚本是 set -e，写成 "grep ... && fail" 时 grep 不匹配就会直接终止脚本（假失败）
+if grep -q "ip addr" "$WORK/probe.txt"; then
+	fail "dhcp-probe.sh 会改接口地址，探测必须只读"
+fi
 grep -q "cmd_auto" "$WORK/netmode.txt" || fail "netmode：auto 子命令没进镜像"
 debugfs -R "stat /etc/init.d/netmode-auto" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
 	|| fail "缺 /etc/init.d/netmode-auto"
-debugfs -R "stat /etc/rc.d/S99netmode-auto" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
-	&& fail "netmode-auto 被默认启用（自动改网络必须默认关闭）"
+if debugfs -R "stat /etc/rc.d/S99netmode-auto" "$WORK/rootfs.ext4" >/dev/null 2>&1; then
+	fail "netmode-auto 被默认启用（自动改网络必须默认关闭）"
+fi
 debugfs -R "cat /usr/bin/wgctl" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/wgctl.txt" || true
 grep -q "DEFAULT_ADDR=10.0.0.1/24" "$WORK/wgctl.txt" \
 	|| fail "WireGuard 默认地址不是 10.0.0.1/24"
