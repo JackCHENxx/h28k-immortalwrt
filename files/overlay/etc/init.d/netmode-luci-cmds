@@ -33,5 +33,13 @@ start() {
 	uci -q set luci.netmode_restore.name='④ 恢复上次备份（改错 IP 失联自救）'
 	uci -q set luci.netmode_restore.command='/usr/bin/netmode restore'
 
+	uci -q set luci.netmode_auto='command'
+	uci -q set luci.netmode_auto.name='⑤ 自动适配当前网络（自判主/旁路由，失败自动回滚）'
+	uci -q set luci.netmode_auto.command='/usr/bin/netmode --yes auto'
+
+	uci -q set luci.netmode_auto_dry='command'
+	uci -q set luci.netmode_auto_dry.name='⑥ 只探测不改动（先看它判成什么）'
+	uci -q set luci.netmode_auto_dry.command='/usr/bin/netmode auto --dry-run'
+
 	uci -q commit luci
 }

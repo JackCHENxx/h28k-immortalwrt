@@ -221,6 +221,12 @@ else:
         n = re.search(r"luci\.netmode_%s\.name='([^']*)'" % verb, text)
         if n and expect not in n.group(1):
             fail(f"netmode-luci-cmds：netmode_{verb} 按钮名没有写明目标地址 {expect}")
+    m = re.search(r"luci\.netmode_auto\.command='([^']*)'", text)
+    if not m or "--yes auto" not in m.group(1):
+        fail("netmode-luci-cmds：没有注册 netmode_auto（或没带 --yes，LuCI 里会失败）")
+    m = re.search(r"luci\.netmode_auto_dry\.command='([^']*)'", text)
+    if not m or "--dry-run" not in m.group(1):
+        fail("netmode-luci-cmds：缺只探测按钮 netmode_auto_dry")
     if not cmds.stat().st_mode & 0o111:
         fail("netmode-luci-cmds 没有执行权限")
     rc = kit / "files/overlay/etc/rc.d/S19netmode-luci-cmds"
@@ -231,7 +237,47 @@ tuning = read(kit / "files/overlay/etc/uci-defaults/99-h28k-tuning")
 if "netmode-luci-cmds start" not in tuning:
     fail("99-h28k-tuning 首次开机没有注册 LuCI 一键命令")
 
-ok("netmode 默认地址 / 非交互确认 / 命令注册检查完成")
+# 自动适配：探测钩子只读、被 $( ) 调用的函数不得 die、失败必须回滚、默认不开机自启
+probe = kit / "files/overlay/usr/lib/netmode/dhcp-probe.sh"
+if not probe.exists():
+    fail("缺 usr/lib/netmode/dhcp-probe.sh，netmode auto 无法探测 LAN 侧 DHCP")
+else:
+    pt = read(probe)
+    if not probe.stat().st_mode & 0o111:
+        fail("dhcp-probe.sh 没有执行权限，udhcpc 调不起来")
+    for bad in ("ip addr", "ifconfig", "uci set", "uci -q set"):
+        if bad in pt:
+            fail(f"dhcp-probe.sh 里出现 `{bad}`：探测不能改接口/配置，会直接改坏现场")
+if "/usr/lib/netmode/dhcp-probe.sh" not in nm:
+    fail("netmode 没有把 udhcpc 指到只读探测钩子")
+if "cmd_auto()" not in nm or "auto)    shift; cmd_auto" not in nm:
+    fail("netmode 缺 auto 子命令或没有接入 dispatch")
+for fn in ("probe_peer", "pick_free_lan", "addr_free", "verify_net"):
+    blk = re.search(r"(?ms)^%s\(\) \{.*?^\}" % fn, nm)
+    if not blk:
+        fail(f"netmode 缺自动适配辅助函数 {fn}")
+    elif fn in ("probe_peer", "pick_free_lan", "addr_free") and "die " in blk.group(0):
+        fail(f"{fn} 里用了 die，而它在 $( ) 中被调用，父进程会拿空值继续写配置")
+auto_fn = re.search(r"(?ms)^cmd_auto\(\) \{.*?^\}", nm)
+if not auto_fn or "cmd_restore" not in auto_fn.group(0):
+    fail("cmd_auto 没有在自检失败时回滚（必须调 cmd_restore）")
+if "verify_net" not in (auto_fn.group(0) if auto_fn else ""):
+    fail("cmd_auto 应用后没有验证")
+init_auto = kit / "files/overlay/etc/init.d/netmode-auto"
+if not init_auto.exists():
+    fail("缺 /etc/init.d/netmode-auto（开机自动适配入口）")
+else:
+    it = read(init_auto)
+    if "@mode[0].auto" not in it:
+        fail("netmode-auto 没有读 auto 开关，会无条件改网络")
+    if not init_auto.stat().st_mode & 0o111:
+        fail("netmode-auto 没有执行权限")
+    if (kit / "files/overlay/etc/rc.d/S99netmode-auto").exists():
+        fail("netmode-auto 被默认启用：自动改网络必须默认关闭")
+if "netmode.@mode[0].auto='0'" not in tuning:
+    fail("99-h28k-tuning 没有把开机自动适配默认设为关")
+
+ok("netmode 默认地址 / 非交互确认 / 命令注册 / 自动适配检查完成")
 
 if errors:
     print(f"[audit] {len(errors)} 项失败，停止构建", file=sys.stderr)

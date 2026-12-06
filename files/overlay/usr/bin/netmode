@@ -697,6 +697,256 @@ cmd_setup() {
 	esac
 }
 
+
+# ---------------------------------------------------------------------------
+# 自动适配当前网络（探测 → 决策 → 应用 → 验证 → 失败回滚）
+# ---------------------------------------------------------------------------
+
+# WAN 口有没有物理链路（看 carrier 而不是 operstate：
+# 旁路由模式下 WAN 被 disabled，operstate 恒为 down，看不出线上插没插线）
+wan_carrier() {
+	local dev
+	dev=$(wan_dev)
+	[ -n "$dev" ] || dev="eth1"      # H28K 的 WAN 口固定是 eth1，配置里没写也能看载波
+	[ -r "/sys/class/net/$dev/carrier" ] || return 1
+	[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = "1" ]
+}
+
+# LAN 侧是否有外部 DHCP 服务器（主路由）。有则输出其地址，没有返回 1。
+#
+# 为什么要先把自己的 dnsmasq 停掉：本机在路由模式时也在 br-lan 上发 DHCP，
+# udhcpc 可能收到自己发的 offer（serverid 就是本机地址），而最常见的现场
+# 恰恰是「本机 .1、主路由也是 .1」——靠 serverid==本机地址来排除自己，会把
+# 真正的主路由一起排除掉。所以探测期间临时 dhcp.lan.ignore=1（约 5 秒不
+# 发 DHCP，已连上的终端不受影响），探测完立刻恢复。
+probe_peer() {
+	local dev out="/tmp/netmode-probe.env" was resume=0 serverid router
+	dev=$(uci -q get network.lan.device 2>/dev/null)
+	[ -n "$dev" ] || dev="br-lan"
+	command -v udhcpc >/dev/null 2>&1 || return 1
+
+	was=$(uci -q get dhcp.lan.ignore 2>/dev/null)
+	if [ "$was" != "1" ]; then
+		uci -q set dhcp.lan.ignore='1'
+		uci -q commit dhcp 2>/dev/null
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+		resume=1
+		sleep 1
+	fi
+
+	rm -f "$out"
+	udhcpc -i "$dev" -n -q -t 2 -T 2 -s /usr/lib/netmode/dhcp-probe.sh >/dev/null 2>&1 || true
+
+	if [ "$resume" = "1" ]; then
+		# 无论探测结果如何都要恢复，否则 LAN 上没人发 DHCP
+		if [ -n "$was" ]; then
+			uci -q set dhcp.lan.ignore="$was"
+		else
+			uci -q delete dhcp.lan.ignore
+		fi
+		uci -q commit dhcp 2>/dev/null
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+	fi
+
+	[ -f "$out" ] || return 1
+	serverid=$(sed -n 's/^serverid=//p' "$out")
+	router=$(sed -n 's/^router=//p' "$out")
+	# 优先用 DHCP 里的 router 选项（那是真正的网关），没有再用 serverid。
+	# 个别服务器给多个网关，只取第一个。
+	local v
+	for v in "$router" "$serverid"; do
+		[ -n "$v" ] || continue
+		v=${v%%,*}; v=${v%% *}
+		if is_host_ipv4 "$v"; then
+			echo "$v"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 目标地址是否空闲：ping 不通且邻居表里没有
+addr_free() {
+	[ -n "$1" ] || return 1
+	ping -c1 -W1 "$1" >/dev/null 2>&1 && return 1
+	ip neigh show "$1" 2>/dev/null | grep -q "REACHABLE\|STALE\|DELAY" && return 1
+	return 0
+}
+
+# 旁路由需要换地址时挑一个：优先 .10，其次 .20/.30…，最后 .2 起
+pick_free_lan() {
+	local up="$1" mask="$2" cur="$3" base cand
+	[ -n "$up" ] || return 1
+	base=${up%.*}
+	for cand in .10 .20 .30 .40 .50 .60 .2 .3 .4 .5; do
+		cand="$base$cand"
+		[ "$cand" = "$up" ] && continue
+		[ "$cand" = "$cur" ] && continue
+		same_subnet "$cand" "$up" "$mask" || continue
+		is_host_ipv4 "$cand" || continue
+		addr_free "$cand" && { echo "$cand"; return 0; }
+	done
+	return 1
+}
+
+# 探测结果（key=value，便于 status/dry-run 阅读）
+detect_env() {
+	local dev proto ipaddr gw peer link net
+	dev=$(wan_dev)
+	proto=$(uci -q get network.wan.proto 2>/dev/null)
+	ipaddr=$(uci -q get network.wan.ipaddr 2>/dev/null)
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+	# 自己发的 offer 会被 probe_peer 按 serverid 排掉，所以开着 DHCP 也能探测
+	peer=$(probe_peer 2>/dev/null)
+	link="down"
+	wan_carrier && link="up"
+	net="no"
+	if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1; then net="yes"
+	elif ping -c1 -W2 223.5.5.5 >/dev/null 2>&1; then net="yes"
+	fi
+	printf 'wan_dev=%s\nwan_link=%s\nwan_proto=%s\nwan_ip=%s\nwan_gw=%s\nwan_disabled=%s\nlan_ip=%s\nlan_mask=%s\nlan_dhcp=%s\nlan_peer=%s\ninternet=%s\n' \
+		"${dev:-无}" "$link" "${proto:-无}" "${ipaddr:-无}" "${gw:-无}" \
+		"$(uci -q get network.wan.disabled 2>/dev/null)" "$(lan_ip)" "$(lan_mask)" \
+		"$([ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] && echo off || echo on)" \
+		"${peer:-无}" "$net"
+}
+
+# 应用后自检：旁路由看上游通不通（ICMP 被拦时退一步看 ARP 有没有解析），
+# 主路由看默认路由有没有起来。主路由拿不到地址时不回滚——接线是对的，
+# 回滚也解决不了上游问题，反而把用户刚做的改动撤掉。
+verify_net() {
+	local up="$1" i=0
+	while [ "$i" -lt 5 ]; do
+		sleep 2
+		if [ -n "$up" ]; then
+			ping -c1 -W2 "$up" >/dev/null 2>&1 && return 0
+			# 上游禁 ping 但 ARP 通了，也算网络是通的
+			ip neigh show "$up" 2>/dev/null | grep -q "REACHABLE\|STALE\|DELAY" && return 0
+		else
+			ip -4 route show default 2>/dev/null | grep -q '^default' && return 0
+		fi
+		i=$((i + 1))
+	done
+	if [ -z "$up" ] && wan_carrier; then
+		echo "提示: WAN 口有链路但还没拿到地址（PPPoE 可能仍在拨号），保留本次配置" >&2
+		return 0
+	fi
+	return 1
+}
+
+cmd_auto() {
+	local dry=0 mode target up peer gw cur mask why hint=""
+	case "${1:-}" in
+		--dry-run|-n) dry=1 ;;
+		enable)
+			ensure_conf
+			uci -q set ${CONF}.@mode[0].auto='1'
+			uci -q commit ${CONF}
+			/etc/init.d/netmode-auto enable >/dev/null 2>&1 || true
+			echo "已开启开机自动适配（关闭: netmode auto disable）"
+			return 0
+			;;
+		disable)
+			ensure_conf
+			uci -q set ${CONF}.@mode[0].auto='0'
+			uci -q commit ${CONF}
+			/etc/init.d/netmode-auto disable >/dev/null 2>&1 || true
+			echo "已关闭开机自动适配"
+			return 0
+			;;
+		status)
+			detect_env
+			if [ "$(uci -q get ${CONF}.@mode[0].auto 2>/dev/null)" = "1" ]; then
+				echo "auto=on"
+			else
+				echo "auto=off"
+			fi
+			return 0
+			;;
+	esac
+
+	ensure_conf
+	mask=$(lan_mask)
+	cur=$(lan_ip)
+	is_valid_mask "$mask" || die "LAN 掩码非法（$mask），无法自动适配"
+
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+
+	# 判定顺序：
+	#   1) WAN 口插着线 → 主路由接法。接线决定拓扑，WAN 还没拿到地址也算。
+	#   2) WAN 口没线、LAN 口探到外部 DHCP 服务器 → 旁路由接法。
+	#   3) 都不满足 → 判断不了，一个字节都不改（免得把独立组网的机器改成旁路由）。
+	if wan_carrier; then
+		mode=router
+		up=""
+		target="$cur"
+		why="WAN 口有链路，按主路由接法处理${gw:+（网关 $gw）}"
+	else
+		peer=$(probe_peer 2>/dev/null)
+		if [ -z "$peer" ]; then
+			echo "判断不了当前接法：WAN 口没插线，LAN 口也没探测到别的 DHCP 服务器。"
+			echo "确认网线插在上级设备的 LAN 口，或用向导手动选模式。"
+			return 1
+		fi
+		mode=bypass
+		up="$peer"
+		why="WAN 口没插线，LAN 口探测到 DHCP 服务器 $peer"
+		if [ -n "$cur" ] && [ "$cur" != "$up" ] && same_subnet "$cur" "$up" "$mask"; then
+			target="$cur"
+		else
+			target=$(pick_free_lan "$up" "$mask" "$cur")
+			[ -n "$target" ] || die "找不到可用本机地址（上游 $up，掩码 $mask）"
+		fi
+	fi
+	[ -n "$target" ] || target="$cur"
+
+	echo "探测结果："
+	echo "  判断     : $([ "$mode" = "bypass" ] && echo 旁路由 || echo 主路由)——$why"
+	echo "  本机地址 : ${cur:-未配置} → ${target:-保持}"
+	[ -n "$up" ] && echo "  上游     : $up"
+
+	if [ "$dry" = "1" ]; then
+		echo "（--dry-run：只探测，最终配置不变；探测期间会短暂停发 DHCP）"
+		return 0
+	fi
+
+	# 已经是这个接法就不折腾（避免无谓断网）
+	if [ "$mode" = "bypass" ] && [ "$(detect_mode)" = "bypass" ] \
+	   && [ "$cur" = "$target" ] && [ "$(upstream)" = "$up" ]; then
+		echo "当前已经是旁路由接法，未做改动"
+		return 0
+	fi
+	if [ "$mode" = "router" ] && [ "$(detect_mode)" = "router" ] \
+	   && [ "$(uci -q get network.wan.disabled 2>/dev/null)" != "1" ]; then
+		echo "当前已经是主路由接法，未做改动"
+		return 0
+	fi
+
+	if [ "$mode" = "bypass" ]; then
+		cmd_bypass "$up" "$target" || return 1
+	else
+		cmd_router "$target" || return 1
+		[ -n "$target" ] && [ "$target" != "$DEFAULT_LAN_ROUTER" ] && \
+			hint="提示: 主路由默认地址是 $DEFAULT_LAN_ROUTER，要改可执行 netmode lanip $DEFAULT_LAN_ROUTER"
+	fi
+
+	if verify_net "$up"; then
+		log "auto: $mode lan=$target up=$up"
+		echo "自动适配完成：$([ "$mode" = "bypass" ] && echo 旁路由 || echo 主路由)，本机 $target${up:+，上游 $up}"
+		[ -n "$hint" ] && echo "$hint"
+		return 0
+	fi
+
+	echo "警告：应用后自检没通过（$([ -n "$up" ] && echo "ping/ARP 都不通 $up" || echo "没拿到默认路由")），正在回滚…" >&2
+	log "auto: verify failed, rollback"
+	if cmd_restore >/dev/null 2>&1; then
+		echo "已回滚到改动前的配置。请检查网线插口和上级设备。" >&2
+	else
+		echo "回滚也失败了，请立刻 SSH 上去执行: netmode restore" >&2
+	fi
+	return 1
+}
+
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
@@ -720,8 +970,9 @@ case "${1:-}" in
 	setup)   shift; cmd_setup "$@" ;;
 	restore) shift; cmd_restore "$@" ;;
 	backups) cmd_backups ;;
+	auto)    shift; cmd_auto "$@" ;;
 	*)
-		echo "用法: netmode {status|bypass [上游] [本机IP]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|restore [时间戳]|backups}"
+		echo "用法: netmode {status|bypass [上游] [本机IP]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|auto [--dry-run|enable|disable|status]|restore [时间戳]|backups}"
 		echo "  旁路由默认本机 $DEFAULT_LAN_BYPASS ，主路由默认本机 $DEFAULT_LAN_ROUTER"
 		exit 1
 		;;

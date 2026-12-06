@@ -17,7 +17,9 @@ H28K 的板级支持目前只存在于 OpenWrt 主线（2026-01 合入）。所�
 | `scripts/adapt.py` 内联改动 | `armv8.mk` 设备定义、`uboot-rockchip/Makefile` 目标、`base-files` 的 LAN/WAN 网口（含默认 IP）、LED、IRQ 绑核 |
 | `scripts/verify_image.sh` | 发布前拆镜像自检：U-Boot、dtb、分区、默认 IP、DHCP 池、包清单 |
 | `files/overlay/etc/uci-defaults/99-h28k-tuning` | 首次开机调优：zram 按内存自适应（2GB→1.5G、4GB→3G）、swappiness 80、packet steering、flow offload，并预置旁路由/恢复备份按钮 |
-| `files/overlay/usr/bin/netmode` | 向导后端脚本（`setup bypass/dhcp/pppoe`、`detect`、`bypass` / `router` / `lanip` / `dhcp` / `status`） |
+| `files/overlay/usr/bin/netmode` | 向导后端脚本（`setup bypass/dhcp/pppoe`、`detect`、`bypass` / `router` / `lanip` / `dhcp` / `status` / `auto`） |
+| `files/overlay/usr/lib/netmode/dhcp-probe.sh` | `udhcpc` 只读探测钩子（只记 serverid/router，不配置接口），供 `netmode auto` 判断 LAN 侧有没有主路由 |
+| `files/overlay/etc/init.d/netmode-auto` | 开机自动适配（默认关闭，`netmode auto enable` 才启用） |
 | `files/overlay/usr/bin/wgctl` | WireGuard 后端（`init` / `status` / `apply` / `keygen` / `peer-add` / `peer-del` / `client-conf`），首次开机由 `98-wireguard` 调 `wgctl init` |
 | `package/luci-app-netmode` | 自带 LuCI 应用：**网络 → 网络向导**（三种联网方式三步配置）与 **网络 → WireGuard 设置**（服务端参数、密钥、对端、客户端配置） |
 
@@ -146,9 +148,28 @@ netmode bypass 192.168.2.254 192.168.2.10   # 直接切旁路由（默认本机 
 netmode router                 # 切回主路由（默认本机 192.168.2.1，WAN DHCP）
 netmode lanip 192.168.1.2      # 只改 IP
 netmode dhcp off               # 关 DHCP（同时关 IPv4/IPv6 分配）
+netmode auto                   # 自动判断主/旁路由并配好（失败自动回滚）
+netmode auto --dry-run         # 只探测、只说结论，不改任何配置
+netmode auto enable|disable    # 开关开机自动适配（默认关）
 netmode backups                # 列出历史快照
 netmode restore [时间戳]       # 回滚到某次快照；不带参数回滚到最初状态（失联自救）
 ```
+
+### 自动适配（不想自己选模式时用）
+
+插好网线，执行 `netmode auto`（或 LuCI「网络向导」顶部的**自动适配当前网络**按钮），它会自己判断该怎么配：
+
+| 探测到什么 | 结论 | 动作 |
+| --- | --- | --- |
+| WAN 口有链路（插着线） | 主路由接法 | 保持本机地址，开 DHCP，WAN 按原 proto 工作（没配过的拉成 DHCP） |
+| WAN 口没插线、LAN 口有别的 DHCP 服务器 | 旁路由接法 | 本机挪到同网段空闲地址（优先 `.10`），网关/DNS 指向那台服务器，关本机 DHCP |
+| 都没有 | 判断不了 | 一个字节都不改，只打印诊断 |
+
+判定用的是**网线插在哪个口**，不是"WAN 有没有拿到地址"：WAN 口插着线但拨号还没成功，也按主路由处理，因为接线已经决定了拓扑。
+
+探测 LAN 侧那一步会**临时停发 DHCP 约 5 秒**（`dhcp.lan.ignore=1` 再立刻恢复）。原因是本机路由模式下也在 `br-lan` 上发 DHCP，不停掉就会收到自己发的 offer；而最常见的现场恰恰是"本机 `.1`、主路由也是 `.1`"，靠"serverid 等于本机地址就当作自己"会把真主路由一起排掉。
+
+安全上的四道锁：改配置前先备份快照；应用后 30 秒内自检（旁路由 ping 上游、主路由看默认路由）；自检不过自动 `netmode restore` 回滚；开机自动适配**默认关闭**，要 `netmode auto enable` 才开（判断错就是失联，不能默认替用户做决定）。
 
 **默认地址固定为：主路由 `192.168.2.1`、旁路由 `192.168.2.10`。** 所以切模式会换 IP，切完请用新地址访问后台；LuCI 里的两个一键按钮名字里写明了目标地址。
 
@@ -162,7 +183,7 @@ DHCP 池会跟着 LAN 掩码自动重算：`/24` 下仍是 `.38–.243`（与默
 
 旁路由模式下 `network.lan.dns` 会指向上游主路由，前提是主路由本身能解析（家用主路由基本都可以）。如果上游是纯光猫不做 DNS，请在「网络 → DHCP/DNS」里手工加一个可用的 DNS。
 
-LuCI 里那四个一键按钮由 `/etc/init.d/netmode-luci-cmds` 在**每次开机**刷新（不是只写在首次开机的 uci-defaults 里），所以升级固件保留配置时旧按钮也会被更新，不会出现"点了没反应"。
+LuCI 里那六个一键按钮由 `/etc/init.d/netmode-luci-cmds` 在**每次开机**刷新（不是只写在首次开机的 uci-defaults 里），所以升级固件保留配置时旧按钮也会被更新，不会出现"点了没反应"。
 
 切回主路由时不会改动你已有的 PPPoE 拨号或静态 WAN 配置；只有 WAN 还没配过（proto 为空或 dhcp）才会被设成 DHCP。
 

@@ -41,6 +41,8 @@ touch /etc/config/netmode
 uci -q set netmode.mode='mode'
 uci -q set netmode.@mode[0].mode='router'
 uci -q set netmode.@mode[0].upstream='192.168.2.254'
+# 开机自动适配默认关闭：判断错就是失联，必须用户自己 netmode auto enable 才开
+uci -q set netmode.@mode[0].auto='0'
 
 # 6) 在 LuCI「系统 → 自定义命令」里预置一键按钮（luci-app-commands）
 #    注册逻辑放在 /etc/init.d/netmode-luci-cmds，首次开机和以后每次开机都会刷新，

@@ -204,6 +204,27 @@ return view.extend({
 				_('不确定选哪个：光猫要拨号用「宽带拨号」；已有主路由、这台当二级路由用「连接现有路由器」；') +
 				_('想让这台专门做网关/代理、由主路由发 DHCP，用「旁路由」（默认本机 ') +
 				DEFAULT_LAN_BYPASS + _('）。')),
+			E('h3', {}, _('懒得选？让脚本自己判断')),
+			E('div', { 'class': 'netmode-note' },
+				_('会探测：WAN 口有没有地址/能不能出网、LAN 口上有没有别的主路由在发 DHCP。') +
+				_('能判断就直接配好并验证；判断不了就什么都不改。改错会自动回滚。')),
+			E('div', { 'class': 'netmode-actions' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(self, function() {
+						if (!confirm(_('自动探测并适配当前网络？期间网络会短暂中断。')))
+							return;
+						notify(_('正在探测并适配…'));
+						return run([ '--yes', 'auto' ]).then(function(out) {
+							notify(out || _('已完成'), 'info');
+							/* 结果里带了新的本机地址；地址没变就刷新页面看状态 */
+							window.setTimeout(function() { location.reload(); }, 4000);
+						}).catch(function(err) {
+							notify(_('自动适配未执行：') + (err.message || err), 'warning');
+						});
+					})
+				}, _('自动适配当前网络'))
+			]),
 			E('h3', {}, _('当前状态')),
 			E('div', { 'class': 'netmode-pre' }, self.status)
 		]);
