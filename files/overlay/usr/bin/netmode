@@ -3,8 +3,8 @@
 #
 # 用法：
 #   netmode status
-#   netmode bypass [主路由IP] [本机IP]     # 默认本机 192.168.2.10
-#   netmode router [本机IP]                # 默认恢复 192.168.2.1
+#   netmode bypass [主路由IP] [本机IP]     # 不指定则自动探测上游、在同网段挑空闲地址
+#   netmode router [本机IP]                # 默认恢复 OpenWrt 官方 192.168.1.1
 #   netmode lanip <IP>
 #   netmode dhcp on|off
 #   netmode detect
@@ -16,15 +16,15 @@
 #
 # 环境变量：
 #   NETMODE_YES=1          跳过交互确认（LuCI / setup 自动设置）
-#   NETMODE_KEEP_LANIP=1   router 时不强制改回 192.168.2.1
+#   NETMODE_KEEP_LANIP=1   router 时不强制改回 192.168.1.1
 
 # /lib/functions.sh 缺失时不要让整个脚本静默退出（dash 对 . 失败会 exit 2）
 [ -f /lib/functions.sh ] && . /lib/functions.sh
 
 CONF=netmode
-DEFAULT_LAN_ROUTER=192.168.2.1
-DEFAULT_LAN_BYPASS=192.168.2.10
-DEFAULT_UPSTREAM=192.168.2.254
+# 主路由模式沿用 OpenWrt 官方默认 LAN 地址，不自己发明网段
+DEFAULT_LAN_ROUTER=192.168.1.1
+# 旁路由本机地址不写死（见 pick_free_lan：在上游网段挑空闲，优先 .10）
 BACKUP=/etc/netmode-backup
 BACKUP_KEEP=5
 
@@ -107,6 +107,15 @@ is_valid_mask() {
 	}'
 }
 
+# 是否 RFC1918 私网地址（判定默认路由能不能当旁路由上游用）
+is_private_v4() {
+	case "${1:-}" in
+		10.*|192.168.*) return 0 ;;
+		172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+	esac
+	return 1
+}
+
 same_subnet() {
 	is_valid_mask "$3" || return 1
 	awk -v a="$1" -v b="$2" -v m="$3" 'BEGIN {
@@ -132,9 +141,7 @@ lan_mask() { uci -q get network.lan.netmask 2>/dev/null || echo "255.255.255.0";
 wan_dev() { uci -q get network.wan.device 2>/dev/null || echo ""; }
 
 upstream() {
-	local u
-	u=$(uci -q get ${CONF}.@mode[0].upstream 2>/dev/null)
-	[ -n "$u" ] && echo "$u" || echo "$DEFAULT_UPSTREAM"
+	uci -q get ${CONF}.@mode[0].upstream 2>/dev/null || echo ""
 }
 
 ensure_conf() {
@@ -145,7 +152,6 @@ ensure_conf() {
 	if ! uci -q get ${CONF}.@mode[0] >/dev/null 2>&1; then
 		uci -q set ${CONF}.mode=mode
 		uci -q set ${CONF}.@mode[0].mode='router'
-		uci -q set ${CONF}.@mode[0].upstream="$DEFAULT_UPSTREAM"
 		uci -q commit ${CONF}
 	fi
 }
@@ -402,32 +408,28 @@ commit_all() {
 	uci -q commit ${CONF} 2>/dev/null || true
 }
 
-# 未显式给上游时自动挑一个：LAN 网关 > 默认路由网关（仅当它与本机同网段，
-# 也就是 WAN 是从主路由 DHCP 拿到地址的情况）> DEFAULT_UPSTREAM。
-# PPPoE 拨号时默认路由指向运营商网关，网段不同，会被这里过滤掉，回落到 .254。
+# 找上游主路由：现有 LAN 网关 → 默认路由网关（只认私网地址，避免把运营商网关当主路由）
+# 找不到就返回 1，由调用方要求用户显式指定，不再瞎猜一个 .254
 pick_upstream() {
 	local gw mask ip
-	ip="${1:-$DEFAULT_LAN_BYPASS}"
+	ip="${1:-$(lan_ip)}"
 	mask=$(lan_mask)
 	gw=$(uci -q get network.lan.gateway 2>/dev/null)
-	if [ -n "$gw" ] && is_host_ipv4 "$gw" && same_subnet "$gw" "$ip" "$mask"; then
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && [ "$gw" != "$ip" ]; then
 		echo "$gw"
 		return 0
 	fi
 	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
-	if [ -n "$gw" ] && is_host_ipv4 "$gw" && same_subnet "$gw" "$ip" "$mask"; then
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && is_private_v4 "$gw" && [ "$gw" != "$ip" ]; then
 		echo "$gw"
 		return 0
 	fi
-	echo "$DEFAULT_UPSTREAM"
+	return 1
 }
 
-# 旁路由默认本机地址：未指定则用 192.168.2.10
+# 校验旁路由本机地址（必须已指定，且在 上游 同网段、不与上游相同）
 resolve_bypass_lan() {
 	local ip="$1" up="$2" mask
-	if [ -z "$ip" ]; then
-		ip=$DEFAULT_LAN_BYPASS
-	fi
 	is_host_ipv4 "$ip" || return 1
 	mask=$(lan_mask)
 	is_valid_mask "$mask" || return 1
@@ -474,21 +476,26 @@ cmd_status() {
 
 # bypass [上游] [本机IP]
 cmd_bypass() {
-	local up ip
+	local up ip mask
 	ensure_conf
-	ip="${2:-$DEFAULT_LAN_BYPASS}"
-	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
 
-	if [ -n "${1:-}" ]; then
-		up="$1"
-	else
-		up=$(pick_upstream "$ip")
-		case "$up" in
-			"$DEFAULT_UPSTREAM") log "bypass: 未探测到同网段主路由，回落 $DEFAULT_UPSTREAM" ;;
-			*) echo "提示: 未指定上游，已自动探测到主路由 $up" ;;
-		esac
+	up="${1:-}"
+	if [ -z "$up" ]; then
+		up=$(pick_upstream) || up=""
+		[ -n "$up" ] || die "没探测到上游主路由，请显式指定：netmode bypass <主路由IP> [本机IP]"
+		echo "提示: 未指定上游，已自动探测到主路由 $up"
 	fi
 	is_host_ipv4 "$up" || die "主路由地址不合法: $up"
+
+	# 本机地址不写死：在 上游 同网段里挑空闲地址（优先 .10）
+	mask=$(lan_mask)
+	ip="${2:-}"
+	if [ -z "$ip" ]; then
+		ip=$(pick_free_lan "$up" "$mask" "$(lan_ip)") || ip=""
+		[ -n "$ip" ] || die "在 $up 所在网段找不到空闲地址，请显式指定：netmode bypass $up <本机IP>"
+		echo "提示: 未指定本机地址，已挑空闲地址 $ip"
+	fi
+	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
 
 	# 注意：不能在这里调用会 die 的函数——$( ) 只退出子 shell，父进程会拿着空串继续写配置
 	local newip
@@ -532,7 +539,7 @@ cmd_bypass() {
 	echo "后台: http://$ip"
 }
 
-# router [本机IP]  — 默认恢复 192.168.2.1
+# router [本机IP]  — 默认恢复 OpenWrt 官方 192.168.1.1
 cmd_router() {
 	local ip
 	ensure_conf
@@ -620,11 +627,11 @@ cmd_detect() {
 	[ -n "$gw" ] || gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
 	[ -n "$gw" ] || gw=$(ip -4 route show 2>/dev/null | awk '/via/{print $3; exit}')
 	[ -n "$gw" ] && is_ipv4 "$gw" || gw=""
-	echo "${gw:-$DEFAULT_UPSTREAM}"
+	echo "$gw"
 }
 
 wizard_usage() {
-	echo "用法: netmode setup bypass <主路由IP> [本机IP]   # 本机默认 $DEFAULT_LAN_BYPASS"
+	echo "用法: netmode setup bypass <主路由IP> [本机IP]   # 本机不填=同网段挑空闲（优先 .10）"
 	echo "      netmode setup dhcp [本机IP]                 # 本机默认 $DEFAULT_LAN_ROUTER"
 	echo "      netmode setup pppoe <账号> <密码> [本机IP]"
 }
@@ -639,8 +646,7 @@ cmd_setup() {
 		bypass)
 			up="$2"; ip="$3"
 			is_host_ipv4 "$up" || die "主路由地址不合法"
-			# 未指定本机 IP → 192.168.2.10
-			[ -z "$ip" ] && ip=$DEFAULT_LAN_BYPASS
+			# 未指定本机 IP → 由 cmd_bypass 在 上游 网段挑空闲地址
 			cmd_bypass "$up" "$ip"
 			;;
 		dhcp)
@@ -986,7 +992,7 @@ case "${1:-}" in
 	auto)    shift; cmd_auto "$@" ;;
 	*)
 		echo "用法: netmode {status|bypass [上游] [本机IP]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|auto [--dry-run|enable|disable|status]|restore [时间戳]|backups}"
-		echo "  旁路由默认本机 $DEFAULT_LAN_BYPASS ，主路由默认本机 $DEFAULT_LAN_ROUTER"
+		echo "  旁路由本机地址不填=在上游网段挑空闲（优先 .10）；主路由默认本机 $DEFAULT_LAN_ROUTER"
 		exit 1
 		;;
 esac

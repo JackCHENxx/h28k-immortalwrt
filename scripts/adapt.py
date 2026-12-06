@@ -48,7 +48,7 @@ endef
 """
 
 NET_ARM = """hinlink,h28k)
-		ucidef_set_interface "lan" device "eth0" protocol "static" ipaddr "192.168.2.1" netmask "255.255.255.0"
+		ucidef_set_interface "lan" device "eth0" protocol "static" ipaddr "192.168.1.1" netmask "255.255.255.0"
 		ucidef_set_interface "wan" device "eth1" protocol "dhcp"
 		;;
 """
@@ -174,7 +174,8 @@ def main():
 
     # 0. 上游已收录则停下：宁可失败，也不要覆盖上游更新的板级实现
     stamped = os.path.exists(os.path.join(SRC, STAMP))
-    ours_marker = 'ipaddr "192.168.2.1"' in read(os.path.join(base_etc, "board.d/02_network"))
+    ours_marker = re.search(r'hinlink,h28k\)\s*\n\s*ucidef_set_interface "lan"',
+                            read(os.path.join(base_etc, "board.d/02_network"))) is not None
     if not stamped and not ours_marker and re.search(r"(?m)^define Device/hinlink_h28k\b", read(image_mk)):
         if not args.force:
             die("上游 ImmortalWrt 已收录 H28K（出现 Device/hinlink_h28k）。"
@@ -274,7 +275,7 @@ def main():
 
     net = os.path.join(base_etc, "board.d/02_network")
     set_case_occurrence(1)
-    prepend_case_arm(net, NET_ARM, r'ipaddr "192\.168\.2\.1"')
+    prepend_case_arm(net, NET_ARM, r'hinlink,h28k\)\s*\n\s*ucidef_set_interface "lan"')
     set_case_occurrence(2)
     prepend_case_arm(net, MAC_ARM, r"hinlink,h28k\)\s*\n\s*wan_mac=\$\(macaddr_generate_from_mmc_cid mmcblk0\)")
 
@@ -292,7 +293,7 @@ def main():
         "设备定义": "Device/hinlink_h28k" in read(image_mk),
         "U-Boot 目标": "U-Boot/hinlink-h28k-rk3528" in read(uboot_mk),
         "U-Boot 列表": "  hinlink-h28k-rk3528 \\\n" in read(uboot_mk),
-        "默认 IP": 'ipaddr "192.168.2.1"' in net_txt,
+        "默认 IP": 'ipaddr "192.168.1.1"' in net_txt,
         "网口映射": 'device "eth0"' in net_txt and 'device "eth1"' in net_txt,
         "MAC 生成": re.search(r"hinlink,h28k\)[^\n]*\n[^\n]*macaddr_generate_from_mmc_cid", net_txt) is not None,
         "LED 配置": re.search(r"hinlink,h28k\)[^\n]*\n\s*ucidef_set_led_netdev \"wan\"", read(leds)) is not None,

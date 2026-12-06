@@ -4,7 +4,7 @@
 . /lib/functions.sh
 [ "$(board_name)" = "hinlink,h28k" ] || exit 0
 
-# 1) 默认网段的 192.168.2.1/24 已经写进 board.json（board.d/02_network 的 ipaddr），
+# 1) 默认网段 192.168.1.1/24 已经写进 board.json（board.d/02_network 的 ipaddr），
 #    开机由 config_generate 直接生成，这里只补 DHCP 池。
 #    （本脚本只在首次开机 /overlay 重置时跑；已刷过旧固件的设备升级不会重跑。）
 # DHCP 池对齐 EdgeRouter (EdgeOS)：.38-.243（206 个），租期 24h
@@ -36,11 +36,11 @@ uci -q set network.@globals[0].packet_steering='1'
 uci -q set firewall.@defaults[0].flow_offloading='1'
 uci -q set firewall.@defaults[0].fullcone='1'
 
-# 5) 主路由/旁路由模式状态（确保配置文件存在，uci 才写得进去） + 旁路由上游（供 netmode 使用）
+# 5) 主路由/旁路由模式状态（确保配置文件存在，uci 才写得进去）
+#    upstream 不预置假地址：留空，由 netmode detect/probe 或用户在向导里填
 touch /etc/config/netmode
 uci -q set netmode.mode='mode'
 uci -q set netmode.@mode[0].mode='router'
-uci -q set netmode.@mode[0].upstream='192.168.2.254'
 # 开机自动适配默认关闭：判断错就是失联，必须用户自己 netmode auto enable 才开
 uci -q set netmode.@mode[0].auto='0'
 

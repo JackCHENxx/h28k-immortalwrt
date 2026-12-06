@@ -18,11 +18,11 @@ start() {
 	touch /etc/config/luci
 
 	uci -q set luci.netmode_bypass='command'
-	uci -q set luci.netmode_bypass.name='① 切换为旁路由（本机→192.168.2.10，关 DHCP，网关→192.168.2.254）'
+	uci -q set luci.netmode_bypass.name='① 切换为旁路由（自动探测主路由，本机在同网段挑空闲地址，关 DHCP）'
 	uci -q set luci.netmode_bypass.command='/usr/bin/netmode --yes bypass'
 
 	uci -q set luci.netmode_router='command'
-	uci -q set luci.netmode_router.name='② 恢复主路由（本机→192.168.2.1，开 DHCP/WAN）'
+	uci -q set luci.netmode_router.name='② 恢复主路由（本机→192.168.1.1，开 DHCP/WAN）'
 	uci -q set luci.netmode_router.command='/usr/bin/netmode --yes router'
 
 	uci -q set luci.netmode_status='command'

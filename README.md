@@ -68,9 +68,15 @@ immortalwrt-rockchip-armv8-hinlink_h28k-squashfs-sysupgrade.img.gz
 
 这是一个自带 U-Boot 的完整卡镜像（U-Boot 落在 sector 64，32MiB 对齐），SD 卡和 eMMC 都能直接写。
 默认分区 kernel 64MB / rootfs **2GB**（8GB eMMC 留足余量，剩余空间可在 LuCI 里扩 overlay），
-LuCI 中文界面，**LAN `192.168.2.1`**（DHCP 池 192.168.2.38–243，租期 24h，对齐 EdgeRouter/EdgeOS 默认）。
+LuCI 中文界面，**LAN 用 OpenWrt 官方默认 `192.168.1.1`**（DHCP 池 192.168.1.38–243，租期 24h）。
 
-## 默认 IP 192.168.2.1 是写进固件的，不是开机脚本改的
+## 默认 IP 是 OpenWrt 官方 192.168.1.1（写进固件，不是开机脚本改的）
+
+早先版本把 LAN 写成 `192.168.2.1`，结果和家里的主路由撞车：从主网段打开 `.1` 打到的是主路由，
+H28K 的后台藏在 NAT 后面，表现就像"刷完进不去界面"。现在改回官方默认 `192.168.1.1`，
+不跟任何家用网段抢地址；真想改成别的，用 `netmode lanip` 或向导。
+
+
 
 OpenWrt/ImmortalWrt 的 LAN 默认地址不是硬编码在某个配置文件里，而是开机时由
 `package/base-files/files/bin/config_generate` 生成：它先读 `/etc/board.json` 里每张网卡的
@@ -81,12 +87,12 @@ OpenWrt/ImmortalWrt 的 LAN 默认地址不是硬编码在某个配置文件里�
 
 ```sh
 hinlink,h28k)
-	ucidef_set_interface "lan" device "eth0" protocol "static" ipaddr "192.168.2.1" netmask "255.255.255.0"
+	ucidef_set_interface "lan" device "eth0" protocol "static" ipaddr "192.168.1.1" netmask "255.255.255.0"
 	ucidef_set_interface "wan" device "eth1" protocol "dhcp"
 	;;
 ```
 
-结果就是：**刷完第一次开机就是 192.168.2.1，恢复出厂设置也还是 192.168.2.1**，
+结果就是：**刷完第一次开机就是 192.168.1.1，恢复出厂设置也还是 192.168.1.1**，
 不依赖任何 `uci-defaults` 脚本（那种方式只在首次开机或 overlay 被重置时才跑，
 从旧固件 sysupgrade 上来会保留旧 `network` 配置，看起来就"没生效"）。
 `02_network` 只在开机 detect 阶段跑，板名不对的其它板子完全不受影响。
@@ -94,7 +100,7 @@ hinlink,h28k)
 两个边界要知道：
 
 - 已经跑过系统的机器升级，`/etc/config/network` 是已有的，不会被固件默认值覆盖（这是 OpenWrt 的正常行为，保护你的配置）；
-- 旁路由脚本里 `netmode lanip 192.168.1.2` 改的是**当前运行配置**，不会改固件默认值，恢复出厂后仍回到 `192.168.2.1`。
+- 旁路由脚本里 `netmode lanip 192.168.2.10` 改的是**当前运行配置**，不会改固件默认值，恢复出厂后仍回到 `192.168.1.1`。
 
 ## 默认调优（首次开机自动生效）
 
@@ -108,7 +114,7 @@ hinlink,h28k)
 | `network.packet_steering` | 1 | 四核 A53 上把网卡软中断分摊到多核（ImmortalWrt 默认只对 x86/mt7621/bcm53xx 开） |
 | `firewall.@defaults[0].flow_offloading` | 1 | 软件快速路径（fw4），RK3528 上做 NAT 转发才跑得满千兆 |
 | zram `mem_limit` | 内存的一半 | 2GB→1GB、4GB→2GB，极端不可压数据也不会把内存吃穿 |
-| `dhcp.lan.start` / `limit` / `leasetime` | 38 / 206 / 24h | 地址池 `192.168.2.38–243`，与 EdgeRouter（EdgeOS）默认一致；同时写进 dnsmasq 默认模板，恢复出厂也是这套 |
+| `dhcp.lan.start` / `limit` / `leasetime` | 38 / 206 / 24h | 地址池 `192.168.1.38–243`（跟着 LAN 地址走，恢复出厂也是这套） |
 
 注意：`flow_offloading=1` 和 SQM/QoS 流控冲突，以后要限速，在 LuCI「网络 → 防火墙」里关掉软件流量分载即可；
 `system.zram_*` 改完 `/etc/init.d/zram restart` 生效，可 `zramctl` / `free -h` 核对。
@@ -125,9 +131,10 @@ hinlink,h28k)
 | 连接现有路由器（绿） | WAN 口 DHCP 自动获取 IP，本机做主路由，开 DHCP + NAT | `netmode setup dhcp [本机IP]` |
 | 配置为旁路由（蓝） | LAN 静态、网关/DNS 指向主路由、关本机 DHCP/RA、禁 WAN、LAN 开 masq | `netmode setup bypass <主路由IP> [本机IP]` |
 
-参数页会预填当前 LAN IP，旁路由的主路由地址会用 `netmode detect` 探测（优先取现有 LAN 网关，
-其次取默认路由），探不到才回落到 `192.168.2.254`。应用后进完成页：显示本机地址、执行输出和下一步提示，
-并提供「进入后台」/「再配置一次」。改过 LAN IP 的话，6 秒后自动跳到新地址。
+参数页会预填当前 LAN IP；旁路由页的主路由地址用 `netmode detect` 探测（LAN 网关 / 默认路由），
+探不到就留空让你填。**本机地址可以留空**：会在主路由网段里挑一个没人用的地址（优先 `.10`，
+再 `.20/.30…`，最后 `.2` 起），不会再写死一个可能撞车的地址。应用后进完成页：显示本机地址、执行输出和
+下一步提示，并提供「进入后台」/「再配置一次」。改过 LAN IP 的话，6 秒后自动跳到新地址。
 
 旁路由模式下客户端要借道，需要把**主路由 DHCP 下发的网关和 DNS** 改成这台机器的 LAN IP；
 或者只改需要走它的终端。主路由本身不用动。
@@ -141,11 +148,12 @@ hinlink,h28k)
 ```sh
 netmode status                 # 标记模式 / 实际模式 / 网口 / WG / 备份状态
 netmode detect                 # 探测上级网关（向导预填用）
-netmode setup bypass 192.168.2.254 192.168.2.10
-netmode setup dhcp 192.168.2.1
-netmode setup pppoe 宽带账号 宽带密码 192.168.2.1
-netmode bypass 192.168.2.254 192.168.2.10   # 直接切旁路由（默认本机 192.168.2.10）
-netmode router                 # 切回主路由（默认本机 192.168.2.1，WAN DHCP）
+netmode setup bypass 192.168.2.1            # 本机地址省略=自动挑空闲（优先 .10）
+netmode setup bypass 192.168.2.1 192.168.2.10
+netmode setup dhcp 192.168.1.1              # 主路由，默认就是官方 192.168.1.1
+netmode setup pppoe 宽带账号 宽带密码 192.168.1.1
+netmode bypass                 # 自动探测主路由 + 自动挑本机地址
+netmode router                 # 切回主路由（默认本机 192.168.1.1，WAN DHCP）
 netmode lanip 192.168.1.2      # 只改 IP
 netmode dhcp off               # 关 DHCP（同时关 IPv4/IPv6 分配）
 netmode auto                   # 自动判断主/旁路由并配好（失败自动回滚）
@@ -167,13 +175,13 @@ netmode restore [时间戳]       # 回滚到某次快照；不带参数回滚�
 
 判定用的是**网线插在哪个口**，不是"WAN 有没有拿到地址"：WAN 口插着线但拨号还没成功，也按主路由处理，因为接线已经决定了拓扑。
 
-所以两种接法要认清楚：上级设备接 **WAN 口** → 主路由（多一层 NAT，能上网，终端在第二层网段里）；上级设备接 **LAN 口** → 旁路由（本机 .10，同网段只做网关，推荐）。H28K 只有两个网口，配旁路由时最好先用一根网线把电脑接到 LAN 口、在向导里配好（或 `netmode bypass 主路由IP 192.168.2.10`），再把上级设备的线换到 LAN 口。
+所以两种接法要认清楚：上级设备接 **WAN 口** → 主路由（多一层 NAT，能上网，终端在第二层网段里）；上级设备接 **LAN 口** → 旁路由（本机在同网段挑个空闲地址，只做网关，推荐）。H28K 只有两个网口，配旁路由时最好先用一根网线把电脑接到 LAN 口、在向导里配好（或 `netmode bypass`），再把上级设备的线换到 LAN 口。
 
 探测 LAN 侧那一步会**临时停发 DHCP 约 5 秒**（`dhcp.lan.ignore=1` 再立刻恢复）。原因是本机路由模式下也在 `br-lan` 上发 DHCP，不停掉就会收到自己发的 offer；而最常见的现场恰恰是"本机 `.1`、主路由也是 `.1`"，靠"serverid 等于本机地址就当作自己"会把真主路由一起排掉。
 
 安全上的四道锁：改配置前先备份快照；应用后 30 秒内自检（旁路由 ping 上游、主路由看默认路由）；自检不过自动 `netmode restore` 回滚；开机自动适配**默认关闭**，要 `netmode auto enable` 才开（判断错就是失联，不能默认替用户做决定）。
 
-**默认地址固定为：主路由 `192.168.2.1`、旁路由 `192.168.2.10`。** 所以切模式会换 IP，切完请用新地址访问后台；LuCI 里的两个一键按钮名字里写明了目标地址。
+**地址约定：主路由模式 = 官方默认 `192.168.1.1`；旁路由模式 = 在主路由网段里挑的空闲地址（优先 `.10`）。** 所以切模式会换 IP，切完请用新地址访问后台（向导会提示新地址，不直接刷新页面）。
 
 每次真正改配置前，`netmode` 会把 `network` / `dhcp` / `firewall` / `netmode` 备份到 `/etc/netmode-backup`（第一次的原始值单独保存，之后每次改动再存一份带时间戳的快照，保留最近 5 份）。改错 IP、旁路由切过去连不上时，SSH 进去执行 `netmode restore` 就能回滚；LuCI「系统 → 自定义命令」里也预置了「④ 恢复上次备份」。
 
@@ -181,7 +189,7 @@ netmode restore [时间戳]       # 回滚到某次快照；不带参数回滚�
 
 DHCP 池会跟着 LAN 掩码自动重算：`/24` 下仍是 `.38–.243`（与默认配置一致），掩码更小时（`/25`、`/26`、`/28`…）按可用主机数收缩，不会把地址发到广播地址上去；本机地址如果落在池里，池起点会自动挪到它后面。掩码小于 `/29` 时不发 DHCP 并给出提示。改 LAN 地址、切主路由、开 DHCP、跑 `setup dhcp/pppoe` 都会触发重算。
 
-一键按钮里「切换为旁路由」不带参数时，上游按 `LAN 网关 → 默认路由网关（仅当与本机同网段）→ 192.168.2.254` 的顺序自动挑：从「H28K 当二级路由、WAN 从主路由拿地址」的状态切旁路由，能自动认到主路由地址；PPPoE 拨号时默认路由指向运营商网关，网段不同会被过滤掉，回落 `.254`。主路由如果是 `192.168.2.1` 这类地址，请用**网络向导**或命令行 `netmode bypass <主路由IP> 192.168.2.10` 显式指定；上游与本机不在同一网段时脚本会直接拒绝，不会写出一份连不通的配置。
+一键按钮里「切换为旁路由」不带参数时，上游按 `LAN 网关 → 默认路由网关（只认私网地址）` 的顺序自动挑，**探不到就直接报错让你填，不再猜一个 `.254`**；PPPoE 拨号时默认路由指向运营商网关（公网/100.64 段），会被过滤掉。本机地址同样不写死：在上游网段里 ping + 邻居表挑一个空闲的（优先 `.10`）。上游与本机不在同一网段时脚本会直接拒绝，不会写出一份连不通的配置。
 
 旁路由模式下 `network.lan.dns` 会指向上游主路由，前提是主路由本身能解析（家用主路由基本都可以）。如果上游是纯光猫不做 DNS，请在「网络 → DHCP/DNS」里手工加一个可用的 DNS。
 
@@ -191,11 +199,11 @@ LuCI 里那六个一键按钮由 `/etc/init.d/netmode-luci-cmds` 在**每次开�
 
 典型旁路由接法（主路由同网段）：
 
-1. 主路由（例如 `192.168.2.254`）保持拨号/上网不变；
+1. 主路由（家里的 `192.168.2.1`）保持拨号/上网不变；
 2. H28K 用网线接到主路由的交换机侧；
-3. 向导里选「配置为旁路由」，填主路由 IP，应用 —— 本机地址会变成 `192.168.2.10`；
-4. 把主路由 DHCP 下发的网关/DNS 改成 `192.168.2.10`，或只改需要走它的终端；
-5. 后台改用 `http://192.168.2.10` 访问；想回主路由就点「② 恢复主路由」，地址回到 `192.168.2.1`。
+3. 向导里选「配置为旁路由」，填主路由 IP（`192.168.2.1`），本机地址留空，应用 —— 会自动挑 `192.168.2.10`（被占用就换下一个空闲地址，完成页会显示实际地址）；
+4. 把主路由 DHCP 下发的网关/DNS 改成那个地址，或只改需要走它的终端；
+5. 后台改用 `http://192.168.2.10` 访问；想回主路由就点「② 恢复主路由」，地址回到 `192.168.1.1`。
 
 ## WireGuard（内置服务端）
 
@@ -221,7 +229,7 @@ wgctl peer-del --name=phone
 wgctl client-conf --name=phone --ip=10.0.0.2 --endpoint=<公网IP或域名> --port=51820 --dns=10.0.0.1
 ```
 
-要让 VPN 客户端访问整个内网，客户端配置的 `AllowedIPs` 要包含 `192.168.2.0/24`；默认生成的客户端配置是全局代理（`0.0.0.0/0`），`wg` zone 做 masq 并通过 `wg→wan` 转发，客户端可以经本机上网。升级时如果保留了旧的 `/etc/config/network`，`wg0` 地址不会被覆盖；想统一到新默认值，删掉 `wg0` 后重跑 `wgctl init`，或在设置页里直接改地址。
+要让 VPN 客户端访问整个内网，客户端配置的 `AllowedIPs` 要包含你的 LAN 网段（默认 `192.168.1.0/24`）；默认生成的客户端配置是全局代理（`0.0.0.0/0`），`wg` zone 做 masq 并通过 `wg→wan` 转发，客户端可以经本机上网。升级时如果保留了旧的 `/etc/config/network`，`wg0` 地址不会被覆盖；想统一到新默认值，删掉 `wg0` 后重跑 `wgctl init`，或在设置页里直接改地址。
 
 注意两点：旁路由模式下 WAN 接口是禁用的，外网连不进来，这是预期行为；RK3528 上 WireGuard 走 ChaCha20/NEON，实测通常 200–400Mbps，跑满千兆不现实。
 
@@ -238,7 +246,7 @@ wgctl client-conf --name=phone --ip=10.0.0.2 --endpoint=<公网IP或域名> --po
 | dnsmasq 模板缩进/顺序变化 | 按 `config dhcp lan` section 改 `start/limit/leasetime` 三个键，缺键就补，不整段替换 |
 | 设备定义/U-Boot 锚点消失 | 设备定义退到文件末尾追加，U-Boot 定义退到 `BuildPackage/U-Boot` 之前，列表项退到 `UBOOT_TARGETS :=` 之后 |
 | 包名/feed 变化 | `build.sh` 断言 `kmod-wireguard`、`wireguard-tools`、`luci-proto-wireguard`、`luci-app-netmode` 真的进了 `.config` |
-| 分区/dtb/默认值被悄悄改坏 | `scripts/verify_image.sh` 在发布前拆镜像：U-Boot 在 sector 64、kernel 里是 `hinlink_h28k` dtb、rootfs 2048MB、board.d 里 `192.168.2.1` 和 `eth1`、DHCP 池 `.38–243/24h`、四个包和 `98-wireguard` 都在；任何一项不符，Release 不会发 |
+| 分区/dtb/默认值被悄悄改坏 | `scripts/verify_image.sh` 在发布前拆镜像：U-Boot 在 sector 64、kernel 里是 `hinlink_h28k` dtb、rootfs 2048MB、board.d 里 `192.168.1.1` 和 `eth1`、DHCP 池 `.38–243/24h`、四个包和 `98-wireguard` 都在；任何一项不符，Release 不会发 |
 
 每周四 04:00、08:00、12:00 的 Actions 会先比对构建指纹；上游 release、feed 锁定 commit、本仓库 commit 和配置都没变时直接跳过，不重复编译。首轮若被 GitHub 调度漏掉，后两轮会补上；上游一改，最迟一周内会重新编译，并在“编译”或“校验镜像”这一步失败，而不是等你刷上去才发现网口没了。
 
@@ -279,7 +287,7 @@ wgctl client-conf --name=phone --ip=10.0.0.2 --endpoint=<公网IP或域名> --po
 | 配置项 | 值 | 作用 |
 | --- | --- | --- |
 | `network.lan.proto` | 保持 `static` | LAN 口静态地址 |
-| `network.lan.ipaddr` / `netmask` | 默认 `192.168.2.1` / `255.255.255.0`（可选改） | 与主路由同网段 |
+| `network.lan.ipaddr` / `netmask` | 旁路由：上游网段里的空闲地址（优先 `.10`）/ `255.255.255.0`；不填=自动挑 | 与主路由同网段 |
 | `network.lan.gateway` | 主路由 IP | 默认路由指向主路由 |
 | `network.lan.dns` | 主路由 IP | 本机 dnsmasq 上游，经主路由解析 |
 | `network.wan.disabled` | `1` | WAN 口不用，避免双默认路由 |
@@ -312,7 +320,7 @@ wgctl client-conf --name=phone --ip=10.0.0.2 --endpoint=<公网IP或域名> --po
 
 **所有模式都不动的东西**
 
-- `network.lan.netmask` 仍为 `255.255.255.0`，DHCP 池固定为 `start 38 / limit 206`（`192.168.2.38–243`），租期 `24h`
+- `network.lan.netmask` 仍为 `255.255.255.0`，DHCP 池固定为 `start 38 / limit 206`（`192.168.1.38–243`，随 LAN 地址变），租期 `24h`
 - `firewall` 的 `defaults.input=REJECT`、`defaults.forward=REJECT` 不变，只靠 zone 的 `forward=ACCEPT` 放行 LAN
 - `dhcp.@dnsmasq[0].dns_redirect=1`：所有打到本机的 DNS 都会被导向 dnsmasq（旁路由下也一样，客户端自定义 DNS 会被接管）
 - `flow_offloading` / `packet_steering` 由开机调优脚本设置，切模式不改
@@ -331,7 +339,7 @@ wgctl client-conf --name=phone --ip=10.0.0.2 --endpoint=<公网IP或域名> --po
 2. **写入 eMMC**（两种都行）：
    - 从 SD 卡启动进系统后，把 `.img` 传到 `/tmp`，执行 `dd if=/tmp/xxx.img of=/dev/mmcblk0 bs=4M conv=fsync`；
    - 或短接进 Maskrom，用 RKDevTool：Loader 选 `H28K-Boot-Loader.bin`，system 选解压后的 `.img`，点“执行”。
-3. 网线接 **eth0（RTL8211F 那颗，靠 LAN）**，等 1–2 分钟，浏览器开 `192.168.2.1`。
+3. 网线接 **eth0（RTL8211F 那颗，靠 LAN）**，等 1–2 分钟，浏览器开 `192.168.1.1`（官方默认；期间没连主路由就不会撞车）。
    串口调试参数 `1500000 8N1`。
 
 注意：

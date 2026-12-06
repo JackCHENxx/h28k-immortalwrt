@@ -45,7 +45,7 @@ ok "rootfs 分区 $((SIZE2 / 2048))MB"
 # 6. 拆 rootfs，查默认值/包/脚本
 dd if="$WORK/disk.img" of="$WORK/rootfs.ext4" bs=512 skip="$START2" count="$SIZE2" status=none
 debugfs -R "cat /etc/board.d/02_network" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/net.txt" || true
-grep -q 'ipaddr "192.168.2.1"' "$WORK/net.txt" || fail "board.d 里没有 192.168.2.1"
+grep -q 'ipaddr "192.168.1.1"' "$WORK/net.txt" || fail "board.d 里没有 OpenWrt 官方 192.168.1.1"
 grep -q 'device "eth1"' "$WORK/net.txt" || fail "board.d 里没有 eth1（WAN 口会消失）"
 debugfs -R "cat /etc/config/dhcp" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/dhcp.txt" || true
 dhcp_check() {
@@ -72,10 +72,13 @@ debugfs -R "stat /usr/bin/wgctl" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
 debugfs -R "stat /etc/init.d/netmode-luci-cmds" "$WORK/rootfs.ext4" >/dev/null 2>&1 \
 	|| fail "缺 netmode-luci-cmds 开机脚本（一键按钮不会随升级刷新）"
 debugfs -R "cat /usr/bin/netmode" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/netmode.txt" || true
-grep -q "DEFAULT_LAN_BYPASS=192.168.2.10" "$WORK/netmode.txt" \
-	|| fail "netmode：旁路由默认地址不是 192.168.2.10"
-grep -q "DEFAULT_LAN_ROUTER=192.168.2.1" "$WORK/netmode.txt" \
-	|| fail "netmode：主路由默认地址不是 192.168.2.1"
+grep -q "DEFAULT_LAN_ROUTER=192.168.1.1" "$WORK/netmode.txt" \
+	|| fail "netmode：主路由默认地址不是 OpenWrt 官方 192.168.1.1"
+# 旁路由地址/上游必须是探测来的，镜像里不该再残留写死常量
+if grep -q "DEFAULT_LAN_BYPASS=\|DEFAULT_UPSTREAM=" "$WORK/netmode.txt"; then
+	fail "netmode：镜像里还有写死的旁路由/上游默认地址"
+fi
+grep -q "pick_free_lan" "$WORK/netmode.txt" || fail "netmode：没有按上游网段挑空闲地址的逻辑"
 grep -q "非交互环境请在命令前加 NETMODE_YES=1" "$WORK/netmode.txt" \
 	|| fail "netmode：非交互确认保护没有进镜像"
 # 自动适配：探测钩子必须在，且不能变成会改接口的脚本

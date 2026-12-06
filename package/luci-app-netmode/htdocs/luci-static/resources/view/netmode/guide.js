@@ -7,10 +7,9 @@
 
 var SCRIPT = '/usr/bin/netmode';
 
-/* 与 /usr/bin/netmode 保持一致 */
-var DEFAULT_LAN_ROUTER = '192.168.2.1';
-var DEFAULT_LAN_BYPASS = '192.168.2.10';
-var DEFAULT_UPSTREAM   = '192.168.2.254';
+/* 与 /usr/bin/netmode 保持一致：主路由用 OpenWrt 官方 192.168.1.1，
+   旁路由本机地址不写死，由后端在上游网段挑空闲（优先 .10） */
+var DEFAULT_LAN_ROUTER = '192.168.1.1';
 
 var CSS = [
 	'.netmode-wizard .netmode-grid{display:flex;gap:16px;flex-wrap:wrap;margin:18px 0}',
@@ -38,7 +37,7 @@ var CARDS = [
 	{ kind: 'dhcp', cls: 'netmode-green', title: '连接现有路由器',
 	  desc: 'WAN 口自动获取 IP，本机做主路由（默认 LAN ' + DEFAULT_LAN_ROUTER + '，NAT + DHCP）' },
 	{ kind: 'bypass', cls: 'netmode-blue', title: '配置为旁路由',
-	  desc: '本机默认 ' + DEFAULT_LAN_BYPASS + '，关 DHCP，网关/DNS 指主路由，LAN 做 NAT 借道' }
+	  desc: '本机地址在上游网段自动挑空闲（优先 .10），关 DHCP，网关/DNS 指主路由，LAN 做 NAT 借道' }
 ];
 
 function run(args) {
@@ -52,7 +51,7 @@ function run(args) {
 
 function ipv4ok(s) {
 	var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s || '');
-	/* 拒绝前导零：192.168.2.010 在 netifd 里会失败或被当八进制 */
+	/* 拒绝前导零：192.168.1.010 在 netifd 里会失败或被当八进制 */
 	return !!(m && [ m[1], m[2], m[3], m[4] ].every(function(x) {
 		var n = +x;
 		return n >= 0 && n <= 255 && String(n) === x;
@@ -134,17 +133,17 @@ return view.extend({
 		this.status = res[3] || '';
 		this.detect = (res[4] || '').trim();
 		this.mode = uci.get('netmode', 'mode', 'mode') || 'router';
-		this.upstream = uci.get('netmode', 'mode', 'upstream') || this.detect || DEFAULT_UPSTREAM;
+		this.upstream = uci.get('netmode', 'mode', 'upstream') || this.detect || '';
 		this.lanip = uci.get('network', 'lan', 'ipaddr') || DEFAULT_LAN_ROUTER;
 		this.lanMask = uci.get('network', 'lan', 'netmask') || '255.255.255.0';
 		this.wanDev = uci.get('network', 'wan', 'device') ||
 			uci.get('network', 'wan', 'ifname') || 'WAN';
 		this.lastOut = '';
 
-		/* 旁路由参数页预填：本机用 .10；若当前已是旁路由则保留现址 */
+		/* 旁路由参数页预填：已是旁路由则保留现址，否则留空由后端挑空闲 */
 		this.bypassLanDefault = (this.mode === 'bypass' && this.lanip)
 			? this.lanip
-			: DEFAULT_LAN_BYPASS;
+			: '';
 		/* 主路由参数页预填：默认 .1；已在主路由则保留现址 */
 		this.routerLanDefault = (this.mode === 'router' && this.lanip)
 			? this.lanip
@@ -202,8 +201,7 @@ return view.extend({
 			grid,
 			E('div', { 'class': 'netmode-note' },
 				_('不确定选哪个：光猫要拨号用「宽带拨号」；已有主路由、这台当二级路由用「连接现有路由器」；') +
-				_('想让这台专门做网关/代理、由主路由发 DHCP，用「旁路由」（默认本机 ') +
-				DEFAULT_LAN_BYPASS + _('）。')),
+				_('想让这台专门做网关/代理、由主路由发 DHCP，用「旁路由」（本机地址会自动挑空闲）。')),
 			E('h3', {}, _('懒得选？让脚本自己判断')),
 			E('div', { 'class': 'netmode-note' },
 				_('会看：WAN 口有没有插线、LAN 口上有没有别的主路由在发 DHCP。') +
@@ -242,32 +240,35 @@ return view.extend({
 		var body = [], argsHint;
 
 		if (kind == 'bypass') {
-			var upInput = textInput(self.upstream || self.detect || DEFAULT_UPSTREAM, DEFAULT_UPSTREAM);
-			var ipInput = textInput(self.bypassLanDefault, DEFAULT_LAN_BYPASS);
+			var upInput = textInput(self.upstream || self.detect || '', _('主路由 LAN IP，如 192.168.1.1'));
+			var ipInput = textInput(self.bypassLanDefault, _('留空＝自动挑空闲（优先 .10）'));
 
 			body.push(field(_('主路由地址'), upInput,
 				_('主路由的 LAN IP。旁路由模式下，本机网关与 DNS 都指向它。')));
 			body.push(field(_('本机地址'), ipInput,
-				_('默认 ') + DEFAULT_LAN_BYPASS +
-				_('，与主路由同网段，且不要和主路由/其它设备冲突。')));
+				_('留空即可：会在主路由网段里挑一个没人用的地址（优先 .10，退 .20/.30…）。')));
 
 			argsHint = _('应用后：本机 DHCP 关闭，WAN 禁用，LAN 开启 masq（回程经本机）。') +
 				_('请在主路由 DHCP 里把网关/DNS 改成这台机器的地址，或只改需要走它的终端。');
 
 			self._apply = function() {
 				var up = (upInput.value || '').trim(),
-				    ip = (ipInput.value || '').trim() || DEFAULT_LAN_BYPASS;
+				    ip = (ipInput.value || '').trim();
 
 				if (!hostIpv4ok(up)) { notify(_('主路由地址不是可用的 IPv4'), 'error'); return; }
-				if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
-				if (up === ip) { notify(_('主路由地址不能与本机相同'), 'error'); return; }
-				if (!sameSubnet(up, ip, self.lanMask)) {
-					notify(_('主路由与本机地址不在同一网段（掩码 ') + self.lanMask + _('），旁路由不能这样接'), 'error');
-					return;
+				if (ip) {
+					if (!hostIpv4ok(ip)) { notify(_('本机地址不是可用的 IPv4'), 'error'); return; }
+					if (up === ip) { notify(_('主路由地址不能与本机相同'), 'error'); return; }
+					if (!sameSubnet(up, ip, self.lanMask)) {
+						notify(_('主路由与本机地址不在同一网段（掩码 ') + self.lanMask + _('），旁路由不能这样接'), 'error');
+						return;
+					}
 				}
-				if (!confirm(_('将把本机配为旁路由（') + ip + _('，上游 ') + up + _('），继续？'))) return;
+				if (!confirm(_('将把本机配为旁路由（本机 ') + (ip || _('自动挑空闲')) +
+				    _('，上游 ') + up + _('），继续？'))) return;
 
-				return self.apply([ 'setup', 'bypass', up, ip ], kind, ip !== self.lanip);
+				return self.apply(ip ? [ 'setup', 'bypass', up, ip ] : [ 'setup', 'bypass', up ],
+					kind, true);
 			};
 		} else if (kind == 'dhcp') {
 			var dIp = textInput(self.routerLanDefault, DEFAULT_LAN_ROUTER);
@@ -343,9 +344,12 @@ return view.extend({
 		return run(args).then(function(out) {
 			self.lastOut = out || _('已应用');
 
-			/* 从参数里取出最终本机 IP */
-			if (kind === 'bypass')
-				self.lanip = args[3] || DEFAULT_LAN_BYPASS;
+			/* 从参数/输出里取出最终本机 IP（地址是后端自动挑的时候只能看输出） */
+			if (kind === 'bypass') {
+				var m = /已挑空闲地址\s*([0-9.]+)/.exec(out || '') ||
+				        /本机地址\s*:\s*([0-9.]+)/.exec(out || '');
+				self.lanip = args[3] || (m ? m[1] : '') || self.lanip;
+			}
 			else if (kind === 'dhcp')
 				self.lanip = args[2] || DEFAULT_LAN_ROUTER;
 			else if (kind === 'pppoe')

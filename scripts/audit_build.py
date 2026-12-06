@@ -169,10 +169,17 @@ if "fingerprint: " not in read(kit / "scripts/fingerprint.py"):
 
 # 网络向导后端（netmode）：默认地址、非交互确认、IPv6 一致性、状态退出码
 nm = read(kit / "files/overlay/usr/bin/netmode")
-if "DEFAULT_LAN_ROUTER=192.168.2.1" not in nm:
-    fail("netmode：主路由默认地址不是 192.168.2.1")
-if "DEFAULT_LAN_BYPASS=192.168.2.10" not in nm:
-    fail("netmode：旁路由默认地址不是 192.168.2.10")
+if "DEFAULT_LAN_ROUTER=192.168.1.1" not in nm:
+    fail("netmode：主路由默认地址不是 OpenWrt 官方 192.168.1.1")
+# 旁路由本机地址、上游都不再写死，出现写死常量说明改回老逻辑了
+for hard in ("DEFAULT_LAN_BYPASS=", "DEFAULT_UPSTREAM="):
+    if hard in nm:
+        fail(f"netmode：又出现写死常量 {hard}，应改为按上游网段挑空闲/显式指定")
+if "pick_free_lan" not in nm:
+    fail("netmode：旁路由没有按上游网段挑空闲地址")
+if re.search(r"(?ms)^pick_upstream\(\) \{.*?^\}", nm) and \
+        "return 1" not in re.search(r"(?ms)^pick_upstream\(\) \{.*?^\}", nm).group(0):
+    fail("netmode：pick_upstream 探测不到上游时应 return 1，不能回落一个猜的地址")
 if "[ -t 0 ] || return 0" in nm:
     fail("netmode：need_yes 又在非 TTY 时静默放行，无确认就会改网络")
 if "NETMODE_YES=1" not in nm:
@@ -202,7 +209,7 @@ if "sync_dhcp_pool" not in nm:
 if nm.count("sync_dhcp_pool") < 5:
     fail("netmode：sync_dhcp_pool 没有接到 lanip/router/setup/dhcp on 上")
 if "/^0[0-9]/" not in nm:
-    fail("netmode：is_ipv4 没拒绝前导零（192.168.2.010 会导致 LAN 起不来）")
+    fail("netmode：is_ipv4 没拒绝前导零（192.168.1.010 会导致 LAN 起不来）")
 
 # LuCI 一键命令：每次开机由 init 脚本刷新（uci-defaults 只在首次开机跑，升级会漏）
 cmds = kit / "files/overlay/etc/init.d/netmode-luci-cmds"
@@ -210,7 +217,7 @@ if not cmds.exists():
     fail("缺 /etc/init.d/netmode-luci-cmds，升级保留配置后一键按钮会失效")
 else:
     text = read(cmds)
-    for verb, expect in (("bypass", "192.168.2.10"), ("router", "192.168.2.1")):
+    for verb, expect in (("bypass", "旁路由"), ("router", "192.168.1.1")):
         m = re.search(r"luci\.netmode_%s\.command='([^']*)'" % verb, text)
         if not m:
             fail(f"netmode-luci-cmds：没有注册 netmode_{verb}")
