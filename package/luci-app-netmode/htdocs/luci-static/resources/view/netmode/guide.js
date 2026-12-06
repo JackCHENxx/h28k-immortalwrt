@@ -206,8 +206,9 @@ return view.extend({
 				DEFAULT_LAN_BYPASS + _('）。')),
 			E('h3', {}, _('懒得选？让脚本自己判断')),
 			E('div', { 'class': 'netmode-note' },
-				_('会探测：WAN 口有没有地址/能不能出网、LAN 口上有没有别的主路由在发 DHCP。') +
-				_('能判断就直接配好并验证；判断不了就什么都不改。改错会自动回滚。')),
+				_('会看：WAN 口有没有插线、LAN 口上有没有别的主路由在发 DHCP。') +
+				_('WAN 口插线就按主路由配，没插线但探测到主路由就按旁路由配；') +
+				_('判断不了就一个字节都不改。改完会自检，不通自动回滚。')),
 			E('div', { 'class': 'netmode-actions' }, [
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
@@ -216,9 +217,15 @@ return view.extend({
 							return;
 						notify(_('正在探测并适配…'));
 						return run([ '--yes', 'auto' ]).then(function(out) {
+							out = out || '';
 							notify(out || _('已完成'), 'info');
-							/* 结果里带了新的本机地址；地址没变就刷新页面看状态 */
-							window.setTimeout(function() { location.reload(); }, 4000);
+							/* 地址换了就必须让用户去新地址，不能直接 reload（会连不上） */
+							var m = /→\s*([0-9.]+)/.exec(out);
+							var old = /本机地址\s*:\s*([0-9.]+)/.exec(out);
+							if (m && old && m[1] !== old[1])
+								notify(_('本机地址已改为 ') + m[1] + _('，请用新地址打开后台'), 'warning');
+							else
+								window.setTimeout(function() { location.reload(); }, 3000);
 						}).catch(function(err) {
 							notify(_('自动适配未执行：') + (err.message || err), 'warning');
 						});
