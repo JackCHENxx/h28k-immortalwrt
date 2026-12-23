@@ -1,0 +1,3 @@
+#!/bin/sh
+# 兼容旧名：早期固件里这个脚本叫 h28k-mode，实现已统一到 netmode
+exec /usr/bin/netmode "$@"

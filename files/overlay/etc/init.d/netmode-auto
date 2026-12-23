@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# 开机自动适配当前网络（默认关闭）。
+#
+# 只在 /etc/config/netmode 里 auto=1 时才执行；执行内容是
+# `netmode --yes auto`：探测 → 决策 → 应用 → 验证，验证失败自动回滚。
+#
+# 默认关闭的原因：自动改网络一旦判断错就是失联，必须由用户显式
+# `netmode auto enable` 打开。关掉只需 `netmode auto disable`。
+
+START=99
+STOP=10
+
+start() {
+	[ -x /usr/bin/netmode ] || return 0
+	[ "$(uci -q get netmode.@mode[0].auto 2>/dev/null)" = "1" ] || return 0
+	logger -t netmode-auto "开机自动适配开始"
+	/usr/bin/netmode --yes auto >>/tmp/netmode-auto.log 2>&1
+	logger -t netmode-auto "开机自动适配结束（exit=$?）"
+}

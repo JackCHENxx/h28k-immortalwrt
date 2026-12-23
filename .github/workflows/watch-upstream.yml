@@ -1,0 +1,65 @@
+name: 上游设备支持检查
+
+# 每天看一眼 ImmortalWrt / OpenWrt 的 profiles.json：
+# 精确命中 hinlink_h28k（rc=10）→ 开 issue 提醒退役本仓库的板级补丁；
+# 只出现 RK3528 相关设备（rc=12）→ 开 issue 提醒人工确认是不是改了命名。
+# 只读 downloads 索引，不编译、不动 Release。
+
+on:
+  schedule:
+    - cron: '23 1 * * *'   # UTC 01:23 = 北京时间 09:23
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watch-upstream-device
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查官方 index
+        id: check
+        run: |
+          set +e
+          python3 scripts/check-upstream-device.py | tee "$RUNNER_TEMP/report.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 上游设备支持检查"
+            echo ""
+            echo '```'
+            cat "$RUNNER_TEMP/report.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 10 ]; then
+            echo "::error::检查脚本异常退出 rc=$rc（0=尚未支持, 10=已支持, 12=仅相关设备, 3=取不到数据）"
+            exit "$rc"
+          fi
+
+      - name: 官方有变化则开 issue（幂等）
+        if: steps.check.outputs.rc == '10' || steps.check.outputs.rc == '12'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RC: ${{ steps.check.outputs.rc }}
+        run: |
+          if [ "$RC" = "10" ]; then
+            TITLE="ImmortalWrt 官方已支持 hinlink_h28k"
+          else
+            TITLE="ImmortalWrt 出现 RK3528 相关设备（需人工确认）"
+          fi
+          echo "本次结论：$TITLE"
+          n=$(gh issue list --state open --search "\"$TITLE\" in:title" --json number --jq 'length')
+          if [ "$n" -gt 0 ]; then
+            echo "已有 open issue，跳过创建"
+            exit 0
+          fi
+          gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/report.txt"

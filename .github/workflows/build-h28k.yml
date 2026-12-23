@@ -1,0 +1,310 @@
+name: Build ImmortalWrt for HINLINK H28K
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "ImmortalWrt release tag，留空=自动取最新 stable release"
+        required: false
+        default: ""
+      variant:
+        description: "固件版本：pure=纯净版，netmode=纯净版+角色切换，experience=全功能版"
+        type: choice
+        options:
+          - pure
+          - netmode
+          - experience
+        default: pure
+      force:
+        description: "即使上游/仓库指纹未变化也强制重新编译"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 20 * * 3"   # 周四 04:00 (UTC+8) 首轮
+    - cron: "0 0 * * 4"    # 周四 08:00 (UTC+8) 兜底窗口
+    - cron: "0 4 * * 4"    # 周四 12:00 (UTC+8) 兜底窗口
+
+permissions:
+  contents: write
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      # tag 是标量（两版共用同一个上游 release）；
+      # 具体要建哪些版本、各自指纹和 Release 名放在 targets 里，交给 build 的 matrix
+      tag: ${{ steps.check.outputs.tag }}
+      targets: ${{ steps.check.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查上游/仓库指纹，判断需要编译哪些版本
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          VARIANT_INPUT: ${{ inputs.variant || 'pure' }}
+          FORCE: ${{ inputs.force || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          REPO_URL="https://github.com/immortalwrt/immortalwrt.git"
+
+          # 定时任务三版都跑；手动触发按选中的 variant 跑一个
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            VARIANTS="pure netmode experience"
+          else
+            VARIANTS="$VARIANT_INPUT"
+          fi
+          case "$VARIANTS" in
+            pure|netmode|experience|"pure netmode experience") ;;
+            *) echo "非法 variant: $VARIANTS" >&2; exit 1 ;;
+          esac
+
+          TAG="${INPUT_TAG:-}"
+          if [ -n "$TAG" ]; then
+            # 指定 tag 时两版会写进同一个 Release 互相覆盖，只允许单版本
+            case "$VARIANTS" in
+              *" "*) echo "指定 tag 时只能构建单个 variant" >&2; exit 1 ;;
+            esac
+            printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              || { echo "非法 release tag: $TAG" >&2; exit 1; }
+          else
+            for _ in 1 2 3; do
+              TAG="$(git ls-remote --tags --refs "$REPO_URL" 'v*' 2>/dev/null \
+                | awk '{print $2}' | sed 's#refs/tags/##' \
+                | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+              [ -n "$TAG" ] && break
+              sleep 5
+            done
+            [ -n "$TAG" ] || { echo "取不到 ImmortalWrt 最新 stable tag" >&2; exit 1; }
+          fi
+
+          TARGETS_FILE="$RUNNER_TEMP/targets.tsv"
+          : > "$TARGETS_FILE"
+
+          for V in $VARIANTS; do
+            # netmode 版 = 纯净版 seed + 一行叠加片段，避免两份 seed 各自漂移
+            SEED_EXTRA=""
+            case "$V" in
+              pure)
+                CONFIG_SEED="config/h28k.config"
+                RELEASE="h28k-pure" ;;
+              netmode)
+                CONFIG_SEED="config/h28k.config"
+                SEED_EXTRA="config/h28k-netmode.extra"
+                RELEASE="h28k-netmode" ;;
+              experience)
+                CONFIG_SEED="config/h28k-experience.config"
+                RELEASE="h28k-experience" ;;
+            esac
+            [ -n "${INPUT_TAG:-}" ] && RELEASE="$INPUT_TAG"
+            [ -f "$CONFIG_SEED" ] || { echo "配置种子不存在: $CONFIG_SEED" >&2; exit 1; }
+            [ -z "$SEED_EXTRA" ] || [ -f "$SEED_EXTRA" ] \
+              || { echo "叠加配置不存在: $SEED_EXTRA" >&2; exit 1; }
+
+            FP_ARGS=(--tag "$TAG" --variant "$V" --config "$CONFIG_SEED")
+            [ -n "$SEED_EXTRA" ] && FP_ARGS+=(--extra "$SEED_EXTRA")
+            FINGERPRINT="$(python3 scripts/fingerprint.py "${FP_ARGS[@]}")"
+
+            PREV=""
+            PREV_DIR="$RUNNER_TEMP/prev-$V"
+            rm -rf "$PREV_DIR"
+            mkdir -p "$PREV_DIR"
+            if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" \
+                -p build-info.txt -D "$PREV_DIR" --clobber >/dev/null 2>&1 || true
+            fi
+            if [ -f "$PREV_DIR/build-info.txt" ]; then
+              PREV="$(sed -n 's/^fingerprint: //p' "$PREV_DIR/build-info.txt" | head -n1 || true)"
+            fi
+
+            SHOULD_BUILD=true
+            REASON="上游 tag、feeds 锁定 commit、本仓库 commit 或配置有变化"
+            if [ "$FORCE" = "true" ]; then
+              REASON="手动强制重建"
+            elif [ -z "$PREV" ]; then
+              REASON="没有可用的历史 fingerprint（首次启用或旧 Release 无指纹）"
+            elif [ "$PREV" = "$FINGERPRINT" ]; then
+              SHOULD_BUILD=false
+              REASON="上游 tag、feeds 锁定 commit、本仓库 commit 和配置均未变化"
+            fi
+
+            echo "variant=$V release=$RELEASE"
+            echo "fingerprint=$FINGERPRINT"
+            echo "previous=${PREV:-none}"
+            echo "should_build=$SHOULD_BUILD reason=$REASON"
+
+            if [ "$SHOULD_BUILD" = "true" ]; then
+              printf '%s\t%s\t%s\t%s\t%s\n' \
+                "$V" "$RELEASE" "$FINGERPRINT" "$CONFIG_SEED" "$SEED_EXTRA" >> "$TARGETS_FILE"
+            else
+              {
+                echo "### 跳过构建：$V"
+                echo ""
+                echo "- 上游 release：\`$TAG\`"
+                echo "- 指纹：\`$FINGERPRINT\`"
+                echo "- 原因：$REASON"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          # build 的 matrix 输入：每项一个版本，各带 Release 名与指纹
+          TARGETS="$(python3 -c '
+          import json, sys
+          rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+          print(json.dumps([{"variant": v, "release": r, "fingerprint": f, "seed": s, "extra": x}
+                            for v, r, f, s, x in rows], separators=(",", ":")))
+          ' "$TARGETS_FILE")"
+          echo "targets=$TARGETS"
+          {
+            echo "tag=$TAG"
+            echo "targets=$TARGETS"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: preflight
+    if: needs.preflight.outputs.targets != '' && needs.preflight.outputs.targets != '[]'
+    # matrix 每项带 release/fingerprint，默认 job 名会把指纹拼进去，这里只显示版本
+    name: build (${{ matrix.variant }})
+    strategy:
+      fail-fast: false          # 一版失败不影响另一版发布
+      matrix:
+        include: ${{ fromJSON(needs.preflight.outputs.targets) }}
+    concurrency:
+      # 按版本分组：手动重跑默认版不会掐掉正在跑的体验版
+      group: h28k-build-${{ matrix.variant }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-setuptools python3-pip python3-dev libpython3-dev \
+            swig python3-pyelftools rsync unzip zlib1g-dev file wget cpio || true
+          # U-Boot (RK3528) 打包需要 pyelftools；apt 装不上时用 pip 兜底
+          python3 -c 'import elftools' 2>/dev/null || \
+            python3 -m pip install --break-system-packages pyelftools
+          python3 -c 'import elftools; print("pyelftools", elftools.__version__)'
+
+      - name: 编译固件
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          JOBS: 4
+          VARIANT: ${{ matrix.variant }}
+          CONFIG_SEED: ${{ matrix.seed }}
+          SEED_EXTRA: ${{ matrix.extra }}
+          FINGERPRINT: ${{ matrix.fingerprint }}
+          # 校验步骤要拆根文件系统（debugfs 读不了 squashfs），
+          # 所以让 build.sh 额外把 ext4 变体也收进 out/；发布时只发 squashfs
+          KEEP_EXT4: 1
+        run: ./build.sh
+
+      - name: 生成摘要
+        if: always()
+        run: |
+          if [ -f out/build-info.txt ]; then
+            cat out/build-info.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            ls -lh out >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 校验镜像
+        env:
+          EXPECT_EXTRA: ${{ matrix.variant == 'experience' && 'luci-theme-argon luci-app-argon-config autosamba luci-app-samba4 luci-app-diskman luci-app-filemanager luci-app-dockerman luci-app-openclash' || '' }}
+          EXPECT_ARGON: ${{ matrix.variant == 'experience' && '1' || '0' }}
+          EXPECT_OPENCLASH: ${{ matrix.variant == 'experience' && '1' || '0' }}
+          EXPECT_EXTRAS: ${{ matrix.variant == 'experience' && '1' || '0' }}
+          EXPECT_NETMODE: ${{ matrix.variant == 'pure' && '0' || '1' }}
+          EXPECT_ROOTFS_MB: 4096
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # 只发布 squashfs；ext4 只是给 verify_image.sh 拆镜像用（debugfs 读不了 squashfs）
+          imgs=(out/*-ext4-sysupgrade.img.gz)
+          [ "${#imgs[@]}" -gt 0 ] || { echo "没有找到 ext4 sysupgrade 镜像（校验用）" >&2; exit 1; }
+          for img in "${imgs[@]}"; do
+            echo "== 校验 $img =="
+            ./scripts/verify_image.sh "$img"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: immortalwrt-h28k-${{ matrix.variant }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 发布 Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL: ${{ matrix.release }}
+          UPSTREAM_TAG: ${{ needs.preflight.outputs.tag }}
+          VARIANT: ${{ matrix.variant }}
+          FINGERPRINT: ${{ matrix.fingerprint }}
+        run: |
+          set -euo pipefail
+          case "$VARIANT" in
+            pure|netmode|experience) ;;
+            *) echo "非法 variant: $VARIANT" >&2; exit 1 ;;
+          esac
+          printf '%s' "$REL" | grep -Eq '^(h28k-pure|h28k-netmode|h28k-experience|v[0-9]+\.[0-9]+\.[0-9]+)$' \
+            || { echo "非法 release: $REL" >&2; exit 1; }
+          # 说明必须每次构建都刷新：只上传资产时 Release 页仍显示首次发布那天的日期和旧指纹，
+          # 看起来就像“没有发布”
+          NOTES="自动构建（$(date -u +%Y-%m-%d)），设备 HINLINK H28K / RK3528，variant=${VARIANT}，上游 ${UPSTREAM_TAG}，fingerprint ${FINGERPRINT:0:12}"
+          if ! gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$REL" -R "$GITHUB_REPOSITORY" \
+              --title "ImmortalWrt H28K ${REL}" --notes "$NOTES"
+          else
+            gh release edit "$REL" -R "$GITHUB_REPOSITORY" \
+              --title "ImmortalWrt H28K ${REL}" --notes "$NOTES"
+          fi
+          # 只发 squashfs：ext4 变体容易让人刷错，且掉电更易写坏根文件系统
+          shopt -s nullglob
+          sq=(out/*-squashfs-sysupgrade.img.gz)
+          [ "${#sq[@]}" -gt 0 ] || { echo "没有找到 squashfs sysupgrade 镜像" >&2; exit 1; }
+
+          # 清掉以前发布过的 ext4 资产（含校验用的那份）
+          while read -r a; do
+            [ -n "$a" ] || continue
+            case "$a" in
+              *-ext4-sysupgrade.img.gz)
+                gh release delete-asset "$REL" "$a" -R "$GITHUB_REPOSITORY" -y || true
+                echo "已删除历史 ext4 资产: $a" ;;
+            esac
+          done < <(gh release view "$REL" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' 2>/dev/null || true)
+
+          # 自编译固件唯一能 apk add 的内核模块来源（官方那份按 vermagic 分包，装不上）
+          kmods=(out/h28k-kmods-*.tar.gz)
+          [ "${#kmods[@]}" -gt 0 ] || echo "警告: 没有 kmods 包，后装内核模块会受限" >&2
+          idx=()
+          if [ -f out/kmods-index.txt ]; then idx=(out/kmods-index.txt); fi
+
+          # 校验和只覆盖真正发布出去的文件；逐个判存在，缺文件不能让 set -e 杀掉整个发布
+          : > out/sha256sums.txt
+          ( cd out
+            for f in ./*-squashfs-sysupgrade.img.gz build-info.txt h28k-kmods-*.tar.gz kmods-index.txt; do
+              if [ -f "$f" ]; then sha256sum "$f" >> sha256sums.txt; fi
+            done )
+
+          gh release upload "$REL" -R "$GITHUB_REPOSITORY" \
+            "${sq[@]}" out/sha256sums.txt out/build-info.txt \
+            ${kmods[@]+"${kmods[@]}"} ${idx[@]+"${idx[@]}"} --clobber
