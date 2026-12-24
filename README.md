@@ -8,9 +8,11 @@
 
 | 版本 | 内容 | Release | 配置 |
 | --- | --- | --- | --- |
-| **纯净版** | 官方默认包集合 + 板级支持，零自研脚本、零调优 | `h28k-pure` | `config/h28k.config` |
-| **纯净版 + 角色切换** | 纯净版 + `luci-app-netmode`（主路由/旁路由一键切），其余不动 | `h28k-netmode` | 上面那份 + `config/h28k-netmode.extra` |
-| **全功能版** | 再加 WireGuard、开机调优与插件生态 | `h28k-experience` | `config/h28k-experience.config` |
+| **纯净版** | 官方默认包集合 + 板级支持，零自研脚本、零调优 | [`h28k-pure`](../../releases/tag/h28k-pure) | `config/h28k.config` |
+| **纯净版 + 角色切换** | 纯净版 + `luci-app-netmode`（一条命令改本机角色，换线仍手动），其余不动 | [`h28k-netmode`](../../releases/tag/h28k-netmode) | 上面那份 + `config/h28k-netmode.extra` |
+| **全功能版** | 再加 WireGuard、开机调优与插件生态 | [`h28k-experience`](../../releases/tag/h28k-experience) | `config/h28k-experience.config` |
+
+**选哪个**：只当旁路由 → 纯净版；哪天要顶上去当主路由 → 角色切换版；要 Docker / 代理 / tailnet → 全功能版。
 
 角色切换版不是第三份 seed，而是「纯净版 seed + 一行叠加」，两份的官方包集合永远同步，只有
 `CONFIG_PACKAGE_luci-app-netmode=y` 这一行不同。全功能版额外装：Argon 主题、Samba、磁盘/文件管理、
@@ -20,13 +22,14 @@ DLNA、UPnP、DDNS、WOL、SQM、mwan3、流量统计、frp、Tailscale、Docker
 ## 产物
 
 ```
-immortalwrt-rockchip-armv8-hinlink_h28k-squashfs-sysupgrade.img.gz   # 整盘镜像，17MB
+immortalwrt-rockchip-armv8-hinlink_h28k-squashfs-sysupgrade.img.gz   # 整盘镜像，约 17MB
 h28k-kmods-<vermagic>.tar.gz                                        # 本次构建的内核模块
 kmods-index.txt  build-info.txt  sha256sums.txt
 ```
 
+- 下载后先 `sha256sum -c sha256sums.txt`，再解压刷写。
 - 只发 squashfs。编译也会生成 ext4 变体，但只给 CI 拆镜像自检用（`debugfs` 读不了 squashfs），不上传。
-- 分区 kernel 64MB / rootfs **4GB**，8GB eMMC 留 3.2GB 未分配；LuCI 没有“扩 overlay”按钮，再扩要手工 `parted` + `resize2fs`。
+- 分区 kernel 64MB / rootfs **4GB**，8GB eMMC 留约 3.2GiB 未分配；LuCI 没有“扩 overlay”按钮，再扩要手工 `parted` + `resize2fs`。
 - LAN 用 OpenWrt 官方默认 `192.168.1.1`，DHCP 池官方默认 `.100–.249 / 12h`（只有全功能版的调优脚本会改成 `.38–.243 / 24h`）。
 
 **kmods 为什么要自己发**：每个 kmod 都硬依赖 `kernel (= 6.12.x~<vermagic>-r1)`，vermagic 是内核
@@ -39,13 +42,13 @@ apk add --allow-untrusted /tmp/kmod-*.apk
 ```
 
 tar 里有蓝牙（`kmod-btusb`/`kmod-bluetooth`）、USB 串口（ch341/ftdi/cp210x/acm）、USB 网卡
-（cdc-ether/rndis）、UAS、HID 以及镜像内建的全部 kmod，共 80+ 个。这些在 seed 里是 `=m`：
+（cdc-ether/rndis）、UAS、HID 以及镜像内建的全部 kmod，共 88 个。这些在 seed 里是 `=m`：
 编成包但不进 rootfs，所以纯净版镜像内容不受影响。
 
 ## 构建
 
 **GitHub Actions（推荐，40–70 分钟）**：Actions → `Build ImmortalWrt for HINLINK H28K` → 选 variant →
-跑完自动发 Release。定时任务每周四 04:00/08:00/12:00 各跑一次，三版独立比对指纹，没变化直接跳过。
+跑完自动发 Release。定时任务每周四 04:00 / 08:00 / 12:00（北京时间）各跑一次，三版独立比对指纹，没变化直接跳过。
 
 **本机**（Linux x86_64，≥4 核 / ≥4GB 内存 / ≥30GB 磁盘）：
 
@@ -130,4 +133,4 @@ eMMC 原系统会被整盘覆盖，先备份；默认 root 空密码，刷完先
 - 旁路由不接管 IPv6：主路由直接发 IPv6 的流量会绕过本机。
 - 旁路由默认在 LAN 侧 SNAT；想让上游看到真实客户端 IP 就关掉 lan zone 的 masq，代价是回程不再经过本机。
 - 切模式只 reload 服务，已建立的连接可能短暂中断。
-- 从 2GB 分区的旧固件 sysupgrade 上来，overlay 不会自动长到 4GB，要重新刷卡镜像。
+- 从 2GB 分区的旧固件 sysupgrade 上来，overlay 不会自动长到 4GB，要重刷整盘镜像。

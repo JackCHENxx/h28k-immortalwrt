@@ -310,9 +310,9 @@ jobs:
 
           | Release | 定位 |
           | --- | --- |
-          | [\`h28k-pure\`](../h28k-pure) | 官方默认 + 板级支持，零自研 |
-          | [\`h28k-netmode\`](../h28k-netmode) | 纯净版 + 网络向导（主路由 / 旁路由） |
-          | [\`h28k-experience\`](../h28k-experience) | 再含 WireGuard、调优与插件生态 |
+          | \`h28k-pure\` | 官方默认 + 板级支持，零自研 |
+          | \`h28k-netmode\` | 纯净版 + 网络向导（主路由 / 旁路由） |
+          | \`h28k-experience\` | 再含 WireGuard、调优与插件生态 |
 
           ---
           自动构建 ${BUILD_DATE} · 指纹 \`${FINGERPRINT:0:12}\` · 上游 \`${UPSTREAM_TAG}\`
