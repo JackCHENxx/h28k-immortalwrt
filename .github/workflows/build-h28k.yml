@@ -268,8 +268,57 @@ jobs:
           printf '%s' "$REL" | grep -Eq '^(h28k-pure|h28k-netmode|h28k-experience|v[0-9]+\.[0-9]+\.[0-9]+)$' \
             || { echo "非法 release: $REL" >&2; exit 1; }
           # 说明必须每次构建都刷新：只上传资产时 Release 页仍显示首次发布那天的日期和旧指纹，
-          # 看起来就像“没有发布”
-          NOTES="自动构建（$(date -u +%Y-%m-%d)），设备 HINLINK H28K / RK3528，variant=${VARIANT}，上游 ${UPSTREAM_TAG}，fingerprint ${FINGERPRINT:0:12}"
+          # 看起来就像“没有发布”。所以模板写在 workflow 里，不手改 Release。
+          BUILD_DATE="$(date -u +%Y-%m-%d)"
+          case "$VARIANT" in
+            pure)
+              DESC="官方默认包集合 + H28K 板级支持，**不含任何自研脚本与调优**。适合长期当旁路由跑。" ;;
+            netmode)
+              DESC="纯净版再加 **网络向导**（\`luci-app-netmode\`，主路由 / 旁路由切换），其余不动。" ;;
+            experience)
+              DESC="纯净版之上再加 **WireGuard + 开机调优 + 插件生态**（Argon、Samba、Docker、Tailscale、frp、OpenClash 等）。" ;;
+          esac
+          NOTES=$(cat <<NOTES_EOF
+          **HINLINK H28K**（RK3528，2×千兆口，2GB + 8GB eMMC）· ImmortalWrt \`${UPSTREAM_TAG}\` · rootfs 4GB
+
+          ${DESC}
+
+          ### 下载
+
+          | 文件 | 用途 |
+          | --- | --- |
+          | \`immortalwrt-rockchip-armv8-hinlink_h28k-squashfs-sysupgrade.img.gz\` | 整盘镜像（自带 U-Boot），SD 卡 / eMMC 都能直接写 |
+          | \`h28k-kmods-<vermagic>.tar.gz\` | 本次构建的内核模块，**只能配这一版镜像** |
+          | \`kmods-index.txt\` / \`build-info.txt\` / \`sha256sums.txt\` | 模块清单 / 构建信息 / 校验和 |
+
+          ### 刷机
+
+          \`gunzip\` 出 \`.img\` 后 \`dd if=xxx.img of=/dev/mmcblk0 bs=4M conv=fsync\`（建议先写 SD 卡试）。
+          刷完网线接 **eth0（LAN）**，浏览器开 \`192.168.1.1\`；root 空密码，第一件事是设密码。
+          写 eMMC 时断电会变砖，用 DC 口供电别只靠 Type-C。
+
+          ### 装内核模块
+
+          \`\`\`sh
+          cd /tmp && tar -xzf h28k-kmods-<vermagic>.tar.gz
+          apk add --allow-untrusted /tmp/kmod-*.apk
+          \`\`\`
+
+          vermagic 对不上会 \`breaks: world[kmod-...]\`，别拿别的版本的 tar 混装。
+
+          ### 三个版本
+
+          | Release | 定位 |
+          | --- | --- |
+          | [\`h28k-pure\`](../h28k-pure) | 官方默认 + 板级支持，零自研 |
+          | [\`h28k-netmode\`](../h28k-netmode) | 纯净版 + 网络向导（主路由 / 旁路由） |
+          | [\`h28k-experience\`](../h28k-experience) | 再含 WireGuard、调优与插件生态 |
+
+          ---
+          自动构建 ${BUILD_DATE} · 指纹 \`${FINGERPRINT:0:12}\` · 上游 \`${UPSTREAM_TAG}\`
+          NOTES_EOF
+          )
+          NOTES=$(printf '%s' "$NOTES" | sed -e 's/^          //')
           if ! gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$REL" -R "$GITHUB_REPOSITORY" \
               --title "ImmortalWrt H28K ${REL}" --notes "$NOTES"
