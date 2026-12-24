@@ -12,9 +12,7 @@
 | **纯净版 + 角色切换** | 纯净版 + `luci-app-netmode`（一条命令改完主/旁那几项，换线仍手动），其余不动 | [`h28k-netmode`](../../releases/tag/h28k-netmode) | 上面那份 + `config/h28k-netmode.extra` |
 | **全功能版** | 再加 WireGuard、开机调优与插件生态 | [`h28k-experience`](../../releases/tag/h28k-experience) | `config/h28k-experience.config` |
 
-**选哪个**：一直当旁路由 → 纯净版；会来回切主/旁 → 角色切换版；要 Docker / 代理 / tailnet → 全功能版。
-
-三版都能当主路由，出厂即主路由形态（LAN `192.168.1.1`、DHCP、masq、PPPoE 客户端都齐）。`netmode` 只是把切旁路由要动的四处（LAN IP、DHCP、RA、WAN）收成一条命令，带自检和回滚。
+**怎么选**：只当旁路由 → 纯净版；要偶尔顶上去当主路由 → 角色切换版；要 Docker / 代理 / tailnet → 全功能版。三版都能当主路由（出厂即主路由形态：LAN `192.168.1.1`、DHCP、masq、PPPoE 客户端齐全），角色切换版多的只是把切旁路由要动的 LAN IP、DHCP、RA、WAN 四处收成一条命令，带自检和回滚。
 
 角色切换版不是第三份 seed，而是「纯净版 seed + 一行叠加」，两份的官方包集合永远同步，只有
 `CONFIG_PACKAGE_luci-app-netmode=y` 这一行不同。全功能版额外装：Argon 主题、Samba、磁盘/文件管理、
