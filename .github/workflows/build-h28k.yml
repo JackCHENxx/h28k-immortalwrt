@@ -272,10 +272,13 @@ jobs:
           BUILD_DATE="$(date -u +%Y-%m-%d)"
           case "$VARIANT" in
             pure)
+              TITLE="H28K 纯净版 · ImmortalWrt ${UPSTREAM_TAG}"
               DESC="官方默认包集合 + H28K 板级支持，**不含任何自研脚本与调优**。适合长期当旁路由跑。" ;;
             netmode)
+              TITLE="H28K 纯净版 + 角色切换 · ImmortalWrt ${UPSTREAM_TAG}"
               DESC="纯净版再加 **网络向导**（\`luci-app-netmode\`，主路由 / 旁路由切换），其余不动。" ;;
             experience)
+              TITLE="H28K 全功能版 · ImmortalWrt ${UPSTREAM_TAG}"
               DESC="纯净版之上再加 **WireGuard + 开机调优 + 插件生态**（Argon、Samba、Docker、Tailscale、frp、OpenClash 等）。" ;;
           esac
           NOTES=$(cat <<NOTES_EOF
@@ -321,10 +324,10 @@ jobs:
           NOTES=$(printf '%s' "$NOTES" | sed -e 's/^          //')
           if ! gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$REL" -R "$GITHUB_REPOSITORY" \
-              --title "ImmortalWrt H28K ${REL}" --notes "$NOTES"
+              --title "$TITLE" --notes "$NOTES"
           else
             gh release edit "$REL" -R "$GITHUB_REPOSITORY" \
-              --title "ImmortalWrt H28K ${REL}" --notes "$NOTES"
+              --title "$TITLE" --notes "$NOTES"
           fi
           # 只发 squashfs：ext4 变体容易让人刷错，且掉电更易写坏根文件系统
           shopt -s nullglob
