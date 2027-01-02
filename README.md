@@ -121,7 +121,12 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
 1. **PPPoE 会话互斥**：同一账号不能两台同时拨，切之前先让原主路由断开（`ppp`/`ppp-mod-pppoe`/`kmod-pppoe` 三版都内置）。
 2. **WAN 侧要能看见光猫**：WAN 现在如果挂在主路由 LAN 口上，PPPoE 报文出不去三层，接管时要接到光猫或同二层交换机。
 
-脚本改网络前默认要确认，非交互场景加 `NETMODE_YES=1`；应用后 30 秒自检，不过就自动回滚。
+脚本改网络前默认要确认，非交互场景加 `NETMODE_YES=1`；`auto` 模式应用后 30 秒自检，不过就自动回滚。手动 `bypass/router/lanip` 不自动回滚：切换后旧地址必然断开，按新地址重新访问即可；若新地址不通，把电脑接回 LAN 口用旧地址或串口执行 `netmode restore` 恢复上次备份。
+
+> 切换后如果 **IPv4 ping/TCP 全不通、但 IPv6 链路本地地址还能打开 LuCI**，先看 `ip -4 addr show br-lan` 是不是 `/32`：
+> 本固件默认用 `network.lan.ipaddr='192.168.1.1/24'` 且不写 `netmask`，旧版 `luci-app-netmode`（1.0-r4 及以前）
+> 覆盖 `ipaddr` 时会丢掉 `/24`，导致 `br-lan` 变 `/32`、路由表为空。1.0-r5 起写 LAN 地址统一走 `set_lan_ipv4`
+> 并同时写入 `netmask`，`scripts/test_netmode.sh` 与 `scripts/verify_image.sh` 都会拦截回归。
 
 **不刷整机固件也能用**：`luci-app-netmode` 能单独打成 apk，装进任何 OpenWrt 25.12+ / ImmortalWrt 25.12+ 系统。
 `./scripts/pack-netmode-apk.sh` 产出 `dist/luci-app-netmode-<ver>.apk`，设备上 `apk add --allow-untrusted` 即可；
@@ -155,7 +160,9 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
 - **构建前指纹门禁**：上游 tag、5 个 feed 锁定 commit、本仓库 commit、seed（含 `SEED_EXTRA`）的哈希，
   与 Release 里 `build-info.txt` 一致就跳过编译。强制重编：手动触发勾 `force`。
 - **发布前镜像自检**（`scripts/verify_image.sh`，对两个 layout 各跑一遍）：U-Boot 在 sector 64、dtb 是 `hinlink_h28k`、
-  rootfs 分区大小（`emmc` 4096MB / `sd8g` 8192MB）、`/usr/bin/netmode` 在三版里的有无、默认 DHCP 池、apk 源里 `video` 已注释、必要包齐全。任何一项不符，Release 不发。
+  rootfs 分区大小（`emmc` 4096MB / `sd8g` 8192MB）、`/usr/bin/netmode` 在三版里的有无、写 LAN 地址必须统一走
+  `set_lan_ipv4` 并落 `netmask`、默认 DHCP 池、apk 源里 `video` 已注释、必要包齐全。任何一项不符，Release 不发。
+  工作流 preflight 还会先跑 `scripts/test_netmode.sh`（离线 mock `uci` 的掩码回归测试）。
 - **盯上游收编进度**：`./scripts/check-upstream-device.py`（退出码 0=未支持 / 10=已支持 / 12=疑似改名 / 3=取不到数据），
   `watch-upstream.yml` 每天跑一次，命中就开 issue。仓库 60 天无提交时 GitHub 会暂停定时任务，手动跑一次即恢复。
 - **设备侧脚本** `scripts/device/tailnet-dns.sh`：让 LAN 客户端解析 tailnet 名字（`--check` 比对基线、`--rebuild` 重建）。

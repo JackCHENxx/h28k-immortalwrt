@@ -30,6 +30,21 @@ have() {
 	debugfs -R "stat $1" "$WORK/rootfs.ext4" 2>/dev/null | grep -q "^Inode:"
 }
 
+# 旁路由切换曾把 network.lan.ipaddr='x.x.x.x/24' 覆盖成不带掩码的纯 IP，
+# 又没写 netmask，br-lan 变成 /32 且无路由、IPv4 全断。这里锁死修复必须进镜像。
+netmode_fix_check() {
+	grep -qF 'set_lan_ipv4()' "$WORK/netmode.txt" \
+		|| fail "netmode：缺 set_lan_ipv4()（写 LAN IP 时可能丢失 netmask 变 /32）"
+	grep -qF 'prefix_to_mask()' "$WORK/netmode.txt" \
+		|| fail "netmode：缺 prefix_to_mask()（无法从 ipaddr 的 /prefix 解析掩码）"
+	grep -qF 'uci -q set network.lan.netmask="$mask"' "$WORK/netmode.txt" \
+		|| fail "netmode：set_lan_ipv4 没有同时写入 network.lan.netmask"
+	local cnt
+	cnt=$(grep -cF 'uci -q set network.lan.ipaddr=' "$WORK/netmode.txt" || true)
+	[ "$cnt" = 1 ] \
+		|| fail "netmode：有 $cnt 处直接写 network.lan.ipaddr，必须统一走 set_lan_ipv4（写死掩码）"
+}
+
 # 1. 解压（镜像尾部带 sysupgrade metadata，gzip 会报 trailing garbage，忽略即可）
 gzip -dc "$IMG" > "$WORK/disk.img" 2>/dev/null || true
 [ -s "$WORK/disk.img" ] || fail "解压后镜像为空"
@@ -138,6 +153,7 @@ fi
 		fail "netmode：镜像里还有写死的旁路由/上游默认地址"
 	fi
 	grep -q "pick_free_lan" "$WORK/netmode.txt" || fail "netmode：没有按上游网段挑空闲地址的逻辑"
+	netmode_fix_check
 	ok "角色切换已内置（luci-app-netmode + /usr/bin/netmode）"
 else
 	# 纯净版：包里和文件系统里都不该出现自研件
@@ -172,6 +188,7 @@ if [ "${EXPECT_EXTRAS:-0}" = 1 ]; then
 		fail "netmode：镜像里还有写死的旁路由/上游默认地址"
 	fi
 	grep -q "pick_free_lan" "$WORK/netmode.txt" || fail "netmode：没有按上游网段挑空闲地址的逻辑"
+	netmode_fix_check
 	grep -q "非交互环境请在命令前加 NETMODE_YES=1" "$WORK/netmode.txt" \
 		|| fail "netmode：非交互确认保护没有进镜像"
 	# 自动适配：探测钩子必须在，且不能变成会改接口的脚本

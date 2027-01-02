@@ -39,6 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 运行 netmode LAN 掩码回归测试
+        run: sh scripts/test_netmode.sh
+
       - name: 检查上游/仓库指纹，判断需要编译哪些版本
         id: check
         env:
