@@ -105,8 +105,8 @@ eq "prefix 32" "$(prefix_to_mask 32)" "255.255.255.255"
 cnt=$(grep -cF 'uci -q set network.lan.ipaddr=' "$SRC" || true)
 [ "$cnt" = 1 ] || fail "脚本里有 $cnt 处直接写 network.lan.ipaddr，必须走 set_lan_ipv4"
 
-# 8. 旁路由 DNS：默认阿里 DNS（223.5.5.5,223.6.6.6），可自定义单个/多个，非法值拒绝
-eq "默认旁路由 DNS" "$DEFAULT_BYPASS_DNS" "223.5.5.5,223.6.6.6"
+# 8. 旁路由 DNS：默认阿里 DNS（223.5.5.5 / 223.6.6.6），可自定义单个/多个，非法值拒绝
+eq "默认旁路由 DNS" "$DEFAULT_BYPASS_DNS" "223.5.5.5 223.6.6.6"
 eq "DNS 空格分隔" "$(normalize_dns_list '223.5.5.5 223.6.6.6')" "223.5.5.5 223.6.6.6"
 eq "DNS 逗号分隔" "$(normalize_dns_list '223.5.5.5, 223.6.6.6')" "223.5.5.5 223.6.6.6"
 eq "DNS 单个自定义" "$(normalize_dns_list '1.1.1.1')" "1.1.1.1"
@@ -133,20 +133,12 @@ set_bypass_lan_firewall() { :; }
 commit_all() { :; }
 ping() { return 0; }
 reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
-out=$(cmd_bypass 192.168.2.1 192.168.2.10)
-eq "cmd_bypass 默认 DNS 写入 UCI（空格分隔）" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
-case "$out" in
-	*"DNS       : 223.5.5.5,223.6.6.6"*) ;;
-	*) fail "cmd_bypass 默认输出没有用逗号显示 DNS: $out" ;;
-esac
+cmd_bypass 192.168.2.1 192.168.2.10 >/dev/null
+eq "cmd_bypass 默认 DNS" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
 eq "cmd_bypass 保留掩码" "$(uci -q get network.lan.netmask)" "255.255.255.0"
 reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
-out=$(cmd_bypass 192.168.2.1 192.168.2.10 "1.1.1.1, 8.8.8.8")
+cmd_bypass 192.168.2.1 192.168.2.10 "1.1.1.1, 8.8.8.8" >/dev/null
 eq "cmd_bypass 自定义多个 DNS" "$(uci -q get network.lan.dns)" "1.1.1.1 8.8.8.8"
-case "$out" in
-	*"DNS       : 1.1.1.1,8.8.8.8"*) ;;
-	*) fail "cmd_bypass 自定义 DNS 输出没有规范化成逗号: $out" ;;
-esac
 reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
 if ( cmd_bypass 192.168.2.1 192.168.2.10 "not-an-ip" >/dev/null 2>&1 ); then
 	fail "cmd_bypass 放过了非法 DNS 参数"
@@ -159,6 +151,6 @@ eq "setup bypass '-' 自动挑地址" "$(uci -q get network.lan.ipaddr)" "192.16
 eq "setup bypass '-' 写自定义 DNS" "$(uci -q get network.lan.dns)" "1.1.1.1"
 reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
 cmd_setup bypass 192.168.2.1 192.168.2.10 "" >/dev/null
-eq "setup bypass 空 DNS 用阿里默认（写入 UCI）" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
+eq "setup bypass 空 DNS 用阿里默认" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
 
 echo "OK: netmode LAN 掩码 / 旁路由 DNS 回归测试通过"

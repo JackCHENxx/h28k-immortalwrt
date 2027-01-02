@@ -10,8 +10,8 @@ var SCRIPT = '/usr/bin/netmode';
 /* 与 /usr/bin/netmode 保持一致：主路由用 OpenWrt 官方 192.168.1.1，
    旁路由本机地址不写死，由后端在上游网段挑空闲（优先 .10） */
 var DEFAULT_LAN_ROUTER = '192.168.1.1';
-/* 旁路由默认 DNS：阿里公共 DNS；界面统一用逗号分隔，可改成任意 IPv4（空格或逗号都可输入） */
-var DEFAULT_BYPASS_DNS = '223.5.5.5,223.6.6.6';
+/* 旁路由默认 DNS：阿里公共 DNS；可在旁路由参数页改成任意 IPv4（空格/逗号分隔多个） */
+var DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6';
 
 /* 视觉参照 iStoreOS 网络向导：居中大标题 + 三张彩色卡片（白色圆角图标方块 + 白色标题）
    卡片标题一律用自绘 class，不用主题的 h3（Argon 等主题会给 h3 浅色底，白字会消失） */
@@ -313,7 +313,7 @@ return view.extend({
 		this.hasUpgrade = (res[7] === true);
 		this.mode = ustr(uci.get('netmode', 'mode', 'mode')) || 'router';
 		this.upstream = ustr(uci.get('netmode', 'mode', 'upstream')) || this.detect;
-		this.lanDns = dnsList(uliststr(uci.get('network', 'lan', 'dns'))).join(',');
+		this.lanDns = uliststr(uci.get('network', 'lan', 'dns'));
 
 		var lanParts = ustr(uci.get('network', 'lan', 'ipaddr')).split('/');
 		this.lanip = lanParts[0] || DEFAULT_LAN_ROUTER;
@@ -328,7 +328,7 @@ return view.extend({
 		this.bypassLanDefault = (this.mode === 'bypass' && this.lanip)
 			? this.lanip
 			: '';
-		/* DNS：已是旁路由且配过就保留现值，否则默认阿里 DNS（223.5.5.5,223.6.6.6） */
+		/* DNS：已是旁路由且配过就保留现值，否则默认阿里 DNS（223.5.5.5 / 223.6.6.6） */
 		this.bypassDnsDefault = (this.mode === 'bypass' && this.lanDns)
 			? this.lanDns
 			: DEFAULT_BYPASS_DNS;
@@ -556,7 +556,7 @@ return view.extend({
 			body.push(field(_('本机地址'), ipInput,
 				_('留空即可：会在主路由网段里挑一个没人用的地址（优先 .10，退 .20/.30…）。')));
 			body.push(field(_('DNS 服务器'), dnsInput,
-				_('默认阿里 DNS（223.5.5.5,223.6.6.6），可改为自定义 DNS；多个用逗号分隔（空格也兼容）。')));
+				_('默认阿里 DNS（223.5.5.5 / 223.6.6.6），可改为自定义 DNS；多个用空格或逗号分隔。')));
 
 			subTitle = _('填写主路由地址，本机地址可留空自动挑');
 			argsHint = _('应用后：本机 DHCP 关闭，WAN 禁用，LAN 开启 masq（回程经本机）。') +
@@ -581,7 +581,7 @@ return view.extend({
 					notify(_('DNS 服务器不是可用的 IPv4（可填多个，用空格或逗号分隔）'), 'error');
 					return;
 				}
-				var dns = dnsArr.join(',');
+				var dns = dnsArr.join(' ');
 				if (!confirm(_('将把本机配为旁路由（本机 ') + (ip || _('自动挑空闲')) +
 				    _('，上游 ') + up + _('，DNS ') + dns + _('），继续？'))) return;
 

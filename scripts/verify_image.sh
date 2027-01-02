@@ -43,8 +43,8 @@ netmode_fix_check() {
 	cnt=$(grep -cF 'uci -q set network.lan.ipaddr=' "$WORK/netmode.txt" || true)
 	[ "$cnt" = 1 ] \
 		|| fail "netmode：有 $cnt 处直接写 network.lan.ipaddr，必须统一走 set_lan_ipv4（写死掩码）"
-	grep -qF 'DEFAULT_BYPASS_DNS="223.5.5.5,223.6.6.6"' "$WORK/netmode.txt" \
-		|| fail "netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5,223.6.6.6）"
+	grep -qF 'DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"' "$WORK/netmode.txt" \
+		|| fail "netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5 223.6.6.6）"
 	grep -qF 'normalize_dns_list()' "$WORK/netmode.txt" \
 		|| fail "netmode：缺旁路由 DNS 校验/归一化函数"
 	grep -qF 'uci -q set network.lan.dns="$dns"' "$WORK/netmode.txt" \
@@ -157,7 +157,7 @@ if [ "$EXPECT_NETMODE" = 1 ]; then
 		fail "网络向导菜单仍挂在 Network 二级菜单下"
 	fi
 	debugfs -R "cat /www/luci-static/resources/view/netmode/guide.js" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/guide.txt" || true
-	grep -q "DEFAULT_BYPASS_DNS = '223.5.5.5,223.6.6.6'" "$WORK/guide.txt" \
+	grep -q "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" "$WORK/guide.txt" \
 		|| fail "网络向导页没有默认阿里 DNS 或缺少 DNS 输入框"
 	grep -q "DNS 服务器" "$WORK/guide.txt" \
 		|| fail "网络向导页没有旁路由 DNS 配置项"

@@ -239,8 +239,8 @@ if nm.count("sync_dhcp_pool") < 5:
     fail("netmode：sync_dhcp_pool 没有接到 lanip/router/setup/dhcp on 上")
 if "/^0[0-9]/" not in nm:
     fail("netmode：is_ipv4 没拒绝前导零（192.168.1.010 会导致 LAN 起不来）")
-if 'DEFAULT_BYPASS_DNS="223.5.5.5,223.6.6.6"' not in nm:
-    fail("netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5,223.6.6.6）")
+if 'DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"' not in nm:
+    fail("netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5 223.6.6.6）")
 if "normalize_dns_list()" not in nm:
     fail("netmode：缺旁路由 DNS 校验/归一化函数")
 if 'uci -q set network.lan.dns="$dns"' not in nm:
@@ -253,7 +253,7 @@ if '"admin/netmode"' not in menu_txt:
 if '"admin/network/netmode"' in menu_txt:
     fail("luci-app-netmode 菜单：网络向导仍挂在 Network 二级菜单")
 guide_txt = read(kit / "package/luci-app-netmode/htdocs/luci-static/resources/view/netmode/guide.js")
-if "DEFAULT_BYPASS_DNS = '223.5.5.5,223.6.6.6'" not in guide_txt:
+if "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" not in guide_txt:
     fail("网络向导页：旁路由默认 DNS 不是阿里 DNS")
 if "DNS 服务器" not in guide_txt or "['setup', 'bypass', up, ip || '-', dns]" not in guide_txt:
     fail("网络向导页：旁路由参数页没有 DNS 输入框或没有传给后端")
