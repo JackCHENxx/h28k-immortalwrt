@@ -136,8 +136,50 @@ same_subnet() {
 # 读写辅助
 # ---------------------------------------------------------------------------
 
-lan_ip() { uci -q get network.lan.ipaddr 2>/dev/null || echo ""; }
-lan_mask() { uci -q get network.lan.netmask 2>/dev/null || echo "255.255.255.0"; }
+lan_ip() { uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1; }
+
+prefix_to_mask() {
+	local p="$1" i out="" octet
+	case "$p" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$p" -ge 0 ] && [ "$p" -le 32 ] || return 1
+	for i in 1 2 3 4; do
+		if [ "$p" -ge 8 ]; then
+			octet=255
+			p=$((p - 8))
+		elif [ "$p" -gt 0 ]; then
+			octet=$((256 - (1 << (8 - p))))
+			p=0
+		else
+			octet=0
+		fi
+		out="${out:+$out.}$octet"
+	done
+	echo "$out"
+}
+
+# netmask 可能没写，只写在 ipaddr 的 /prefix 里；两者都没有时按 /24
+lan_mask() {
+	local m p
+	m=$(uci -q get network.lan.netmask 2>/dev/null)
+	if [ -n "$m" ]; then
+		echo "$m"
+		return 0
+	fi
+	p=$(uci -q get network.lan.ipaddr 2>/dev/null | sed -n 's#^[^/]*/\([0-9][0-9]*\)$#\1#p')
+	if [ -n "$p" ]; then
+		prefix_to_mask "$p" && return 0
+	fi
+	echo "255.255.255.0"
+}
+
+# 写 LAN IPv4 时同时落 netmask，否则 ipaddr 里的 /24 被覆盖后会变成 /32，整机 IPv4 无路由
+set_lan_ipv4() {
+	local ip="${1%%/*}" mask
+	mask=$(lan_mask)
+	is_valid_mask "$mask" || mask="255.255.255.0"
+	uci -q set network.lan.ipaddr="$ip"
+	uci -q set network.lan.netmask="$mask"
+}
 wan_dev() { uci -q get network.wan.device 2>/dev/null || echo ""; }
 
 upstream() {
@@ -508,7 +550,7 @@ cmd_bypass() {
 	backup_once
 
 	uci -q set network.lan.proto='static'
-	uci -q set network.lan.ipaddr="$ip"
+	set_lan_ipv4 "$ip"
 	set_mode_marker bypass "$up"
 
 	uci -q set dhcp.lan.ignore='1'
@@ -557,7 +599,7 @@ cmd_router() {
 	backup_once
 
 	uci -q set network.lan.proto='static'
-	uci -q set network.lan.ipaddr="$ip"
+	set_lan_ipv4 "$ip"
 	set_mode_marker router
 	set_router_lan_firewall
 	sync_dhcp_pool
@@ -589,7 +631,7 @@ cmd_lanip() {
 	need_yes "将本机 LAN IP 改为 $1？" || exit 1
 	backup_once
 	uci -q set network.lan.proto='static'
-	uci -q set network.lan.ipaddr="$1"
+	set_lan_ipv4 "$1"
 	sync_dhcp_pool
 	uci -q commit network
 	uci -q commit dhcp
@@ -654,7 +696,7 @@ cmd_setup() {
 			is_host_ipv4 "$ip" || die "本机地址不合法"
 			backup_once
 			uci -q set network.lan.proto='static'
-			uci -q set network.lan.ipaddr="$ip"
+			set_lan_ipv4 "$ip"
 			ensure_conf
 			set_mode_marker router
 			uci -q set network.wan.proto='dhcp'
@@ -679,7 +721,7 @@ cmd_setup() {
 			is_host_ipv4 "$ip" || die "本机地址不合法"
 			backup_once
 			uci -q set network.lan.proto='static'
-			uci -q set network.lan.ipaddr="$ip"
+			set_lan_ipv4 "$ip"
 			ensure_conf
 			set_mode_marker router
 			uci -q set network.wan.proto='pppoe'
