@@ -255,7 +255,10 @@ if '"admin/network/netmode"' in menu_txt:
 guide_txt = read(kit / "package/luci-app-netmode/htdocs/luci-static/resources/view/netmode/guide.js")
 if "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" not in guide_txt:
     fail("网络向导页：旁路由默认 DNS 不是阿里 DNS")
-if "DNS 服务器" not in guide_txt or "['setup', 'bypass', up, ip || '-', dns]" not in guide_txt:
+if "DNS 服务器" not in guide_txt or not re.search(
+    r"\[\s*'setup'\s*,\s*'bypass'\s*,\s*up\s*,\s*ip\s*\|\|\s*'-'\s*,\s*dns\s*\]",
+    guide_txt,
+):
     fail("网络向导页：旁路由参数页没有 DNS 输入框或没有传给后端")
 if "args[3] !== '-'" not in guide_txt:
     fail("网络向导页：本机地址留空自动挑地址时，不能把占位符 '-' 当成最终 IP")
