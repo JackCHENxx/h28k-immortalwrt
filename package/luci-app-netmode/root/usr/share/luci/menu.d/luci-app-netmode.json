@@ -1,7 +1,7 @@
 {
 	"admin/netmode": {
 		"title": "网络向导",
-		"order": 65,
+		"order": 5,
 		"action": {
 			"type": "view",
 			"path": "netmode/guide"
