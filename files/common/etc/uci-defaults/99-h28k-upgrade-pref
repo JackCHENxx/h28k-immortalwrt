@@ -1,0 +1,10 @@
+#!/bin/sh
+# 首次开机默认开启「检查固件更新」，避免第一次打开状态页弹出询问框。
+# luci-app-attendedsysupgrade 的 11_upgrades.js 在
+# attendedsysupgrade.client.login_check_for_upgrades 为空时会弹窗问是否启用；
+# 这里预设为 1：不再弹窗，保持状态页自动检查更新（只检查/提醒，不会自动刷机）。
+touch /etc/config/attendedsysupgrade
+uci -q set attendedsysupgrade.client=client
+uci -q set attendedsysupgrade.client.login_check_for_upgrades='1'
+uci -q commit attendedsysupgrade
+exit 0

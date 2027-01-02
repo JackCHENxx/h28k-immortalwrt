@@ -3,12 +3,12 @@
 #
 # 用法：
 #   netmode status
-#   netmode bypass [主路由IP] [本机IP]     # 不指定则自动探测上游、在同网段挑空闲地址
+#   netmode bypass [主路由IP] [本机IP] [DNS]  # 不指定则自动探测上游、在同网段挑空闲地址；DNS 默认阿里
 #   netmode router [本机IP]                # 默认恢复 OpenWrt 官方 192.168.1.1
 #   netmode lanip <IP>
 #   netmode dhcp on|off
 #   netmode detect
-#   netmode setup bypass <主路由IP> [本机IP]
+#   netmode setup bypass <主路由IP> [本机IP] [DNS]
 #   netmode setup dhcp [本机IP]
 #   netmode setup pppoe <账号> <密码> [本机IP]
 #   netmode restore [时间戳]
@@ -24,6 +24,8 @@
 CONF=netmode
 # 主路由模式沿用 OpenWrt 官方默认 LAN 地址，不自己发明网段
 DEFAULT_LAN_ROUTER=192.168.1.1
+# 旁路由默认 DNS：阿里公共 DNS（223.5.5.5 / 223.6.6.6），向导里可改成自定义
+DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"
 # 旁路由本机地址不写死（见 pick_free_lan：在上游网段挑空闲，优先 .10）
 BACKUP=/etc/netmode-backup
 BACKUP_KEEP=5
@@ -181,6 +183,18 @@ set_lan_ipv4() {
 	uci -q set network.lan.netmask="$mask"
 }
 wan_dev() { uci -q get network.wan.device 2>/dev/null || echo ""; }
+
+# DNS 列表：支持逗号或空格分隔，逐个校验为可用 IPv4 主机地址，输出空格分隔
+normalize_dns_list() {
+	local raw d out=""
+	raw=$(printf '%s' "$1" | tr ',' ' ')
+	for d in $raw; do
+		is_host_ipv4 "$d" || return 1
+		out="${out:+$out }$d"
+	done
+	[ -n "$out" ] || return 1
+	echo "$out"
+}
 
 upstream() {
 	uci -q get ${CONF}.@mode[0].upstream 2>/dev/null || echo ""
@@ -516,9 +530,9 @@ cmd_status() {
 	return 0
 }
 
-# bypass [上游] [本机IP]
+# bypass [上游] [本机IP] [DNS]
 cmd_bypass() {
-	local up ip mask
+	local up ip mask dns dns_norm
 	ensure_conf
 
 	up="${1:-}"
@@ -546,7 +560,13 @@ cmd_bypass() {
 	[ -n "$newip" ] || die "内部错误: 本机地址解析为空，已中止（未改动配置）"
 	ip="$newip"
 
-	need_yes "切换为旁路由？（本机 $ip，上游 $up，关 DHCP）" || exit 1
+	dns="${3:-$DEFAULT_BYPASS_DNS}"
+	dns_norm=$(normalize_dns_list "$dns") \
+		|| die "DNS 地址不合法: $dns（应为 IPv4，多个用空格或逗号分隔）"
+	[ -n "$dns_norm" ] || die "内部错误: DNS 解析为空，已中止（未改动配置）"
+	dns="$dns_norm"
+
+	need_yes "切换为旁路由？（本机 $ip，上游 $up，DNS $dns，关 DHCP）" || exit 1
 	backup_once
 
 	uci -q set network.lan.proto='static'
@@ -557,7 +577,7 @@ cmd_bypass() {
 	uci -q set dhcp.lan.dhcpv6='disabled'
 	uci -q set dhcp.lan.ra='disabled'
 	uci -q set network.lan.gateway="$up"
-	uci -q set network.lan.dns="$up"
+	uci -q set network.lan.dns="$dns"
 	disable_wan
 	set_bypass_lan_firewall
 
@@ -572,10 +592,11 @@ cmd_bypass() {
 			|| echo "警告: 暂时 ping 不通 $up，请确认主路由地址与接线"
 	fi
 
-	log "bypass lan=$ip upstream=$up"
+	log "bypass lan=$ip upstream=$up dns=$dns"
 	echo "已切换为【旁路由】模式"
 	echo "  本机地址  : $ip   （只做网关，不再发 DHCP）"
 	echo "  上游主路由: $up"
+	echo "  DNS       : $dns"
 	echo "  防火墙    : LAN forward=ACCEPT, LAN masq=1（回程经本机）"
 	echo "接下来把主路由 DHCP 的网关/DNS 指向 $ip，或只改需要走本机的终端。"
 	echo "后台: http://$ip"
@@ -673,23 +694,25 @@ cmd_detect() {
 }
 
 wizard_usage() {
-	echo "用法: netmode setup bypass <主路由IP> [本机IP]   # 本机不填=同网段挑空闲（优先 .10）"
+	echo "用法: netmode setup bypass <主路由IP> [本机IP] [DNS]   # 本机不填=同网段挑空闲（优先 .10）；DNS 不填=$DEFAULT_BYPASS_DNS"
 	echo "      netmode setup dhcp [本机IP]                 # 本机默认 $DEFAULT_LAN_ROUTER"
 	echo "      netmode setup pppoe <账号> <密码> [本机IP]"
 }
 
 # LuCI 向导入口：自动 NETMODE_YES=1
 cmd_setup() {
-	local kind="$1" ip="" up="" user="" pass=""
+	local kind="$1" ip="" up="" user="" pass="" dns=""
 	NETMODE_YES=1
 	export NETMODE_YES
 
 	case "$kind" in
 		bypass)
-			up="$2"; ip="$3"
+			up="$2"; ip="$3"; dns="${4:-}"
+			# 向导里本机地址留空时用 "-" 占位，避免空参数在 RPC 传参时被吞掉
+			[ "$ip" = "-" ] && ip=""
 			is_host_ipv4 "$up" || die "主路由地址不合法"
-			# 未指定本机 IP → 由 cmd_bypass 在 上游 网段挑空闲地址
-			cmd_bypass "$up" "$ip"
+			# 未指定本机 IP → 由 cmd_bypass 在 上游 网段挑空闲地址；DNS 留空用默认阿里 DNS
+			cmd_bypass "$up" "$ip" "$dns"
 			;;
 		dhcp)
 			ip="${2:-$DEFAULT_LAN_ROUTER}"
@@ -1033,8 +1056,8 @@ case "${1:-}" in
 	backups) cmd_backups ;;
 	auto)    shift; cmd_auto "$@" ;;
 	*)
-		echo "用法: netmode {status|bypass [上游] [本机IP]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|auto [--dry-run|enable|disable|status]|restore [时间戳]|backups}"
-		echo "  旁路由本机地址不填=在上游网段挑空闲（优先 .10）；主路由默认本机 $DEFAULT_LAN_ROUTER"
+		echo "用法: netmode {status|bypass [上游] [本机IP] [DNS]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|auto [--dry-run|enable|disable|status]|restore [时间戳]|backups}"
+		echo "  旁路由本机地址不填=在上游网段挑空闲（优先 .10），DNS 不填=$DEFAULT_BYPASS_DNS；主路由默认本机 $DEFAULT_LAN_ROUTER"
 		exit 1
 		;;
 esac

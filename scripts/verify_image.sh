@@ -43,6 +43,12 @@ netmode_fix_check() {
 	cnt=$(grep -cF 'uci -q set network.lan.ipaddr=' "$WORK/netmode.txt" || true)
 	[ "$cnt" = 1 ] \
 		|| fail "netmode：有 $cnt 处直接写 network.lan.ipaddr，必须统一走 set_lan_ipv4（写死掩码）"
+	grep -qF 'DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"' "$WORK/netmode.txt" \
+		|| fail "netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5 223.6.6.6）"
+	grep -qF 'normalize_dns_list()' "$WORK/netmode.txt" \
+		|| fail "netmode：缺旁路由 DNS 校验/归一化函数"
+	grep -qF 'uci -q set network.lan.dns="$dns"' "$WORK/netmode.txt" \
+		|| fail "netmode：旁路由没有写入用户配置的 DNS"
 }
 
 # 1. 解压（镜像尾部带 sysupgrade metadata，gzip 会报 trailing garbage，忽略即可）
@@ -145,6 +151,16 @@ if [ "$EXPECT_NETMODE" = 1 ]; then
 	if grep -q '"uci"' "$WORK/menu.json"; then
 		fail "luci-app-netmode 菜单还依赖错误的 uci wireguard 判断"
 	fi
+	grep -q '"admin/netmode"' "$WORK/menu.json" \
+		|| fail "网络向导不在 LuCI 一级菜单（应为 admin/netmode）"
+	if grep -q '"admin/network/netmode"' "$WORK/menu.json"; then
+		fail "网络向导菜单仍挂在 Network 二级菜单下"
+	fi
+	debugfs -R "cat /www/luci-static/resources/view/netmode/guide.js" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/guide.txt" || true
+	grep -q "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" "$WORK/guide.txt" \
+		|| fail "网络向导页没有默认阿里 DNS 或缺少 DNS 输入框"
+	grep -q "DNS 服务器" "$WORK/guide.txt" \
+		|| fail "网络向导页没有旁路由 DNS 配置项"
 fi
 	debugfs -R "cat /usr/bin/netmode" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/netmode.txt" || true
 	grep -q "DEFAULT_LAN_ROUTER=192.168.1.1" "$WORK/netmode.txt" \
@@ -252,6 +268,13 @@ if [ "$WANT_VARIANT" != pure ]; then
 		|| fail "缺 /etc/config/h28k-upgrade 默认配置（更新设置页的加速前缀开关）"
 fi
 ok "设备端升级：fw-upgrade.sh + 每日检查（variant=${WANT_VARIANT}）"
+
+# 首次开机不要弹窗问是否检查更新：预设 attendedsysupgrade 检查更新=开（三版都要）
+have /etc/uci-defaults/99-h28k-upgrade-pref || fail "缺 /etc/uci-defaults/99-h28k-upgrade-pref（首次开机仍会弹窗问是否检查更新）"
+debugfs -R "cat /etc/uci-defaults/99-h28k-upgrade-pref" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/upgpref.txt" || true
+grep -q "login_check_for_upgrades='1'" "$WORK/upgpref.txt" \
+	|| fail "首次开机更新检查预设没有设为默认开启（login_check_for_upgrades=1）"
+ok "首次开机默认开启更新检查（无弹窗）"
 
 # 体验版额外校验：确认 Argon 主题和关键插件不是“只写进 config、没进镜像”
 if [ -n "${EXPECT_EXTRA:-}" ]; then

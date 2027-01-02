@@ -105,4 +105,52 @@ eq "prefix 32" "$(prefix_to_mask 32)" "255.255.255.255"
 cnt=$(grep -cF 'uci -q set network.lan.ipaddr=' "$SRC" || true)
 [ "$cnt" = 1 ] || fail "脚本里有 $cnt 处直接写 network.lan.ipaddr，必须走 set_lan_ipv4"
 
-echo "OK: netmode LAN 掩码回归测试通过"
+# 8. 旁路由 DNS：默认阿里 DNS（223.5.5.5 / 223.6.6.6），可自定义单个/多个，非法值拒绝
+eq "默认旁路由 DNS" "$DEFAULT_BYPASS_DNS" "223.5.5.5 223.6.6.6"
+eq "DNS 空格分隔" "$(normalize_dns_list '223.5.5.5 223.6.6.6')" "223.5.5.5 223.6.6.6"
+eq "DNS 逗号分隔" "$(normalize_dns_list '223.5.5.5, 223.6.6.6')" "223.5.5.5 223.6.6.6"
+eq "DNS 单个自定义" "$(normalize_dns_list '1.1.1.1')" "1.1.1.1"
+if normalize_dns_list '8.8.8.8, not-an-ip' >/dev/null 2>&1; then
+	fail "normalize_dns_list 放过了非法 DNS"
+fi
+if normalize_dns_list '' >/dev/null 2>&1; then
+	fail "normalize_dns_list 放过了空列表"
+fi
+grep -qF 'uci -q set network.lan.dns="$dns"' "$SRC" \
+	|| fail "cmd_bypass 没有把用户/默认 DNS 写进 network.lan.dns"
+grep -qF 'dns="${3:-$DEFAULT_BYPASS_DNS}"' "$SRC" \
+	|| fail "cmd_bypass 没有默认使用阿里 DNS"
+grep -qF 'dns="${4:-}"' "$SRC" \
+	|| fail "cmd_setup bypass 没有接收第 4 个参数 DNS"
+
+# 9. 实际跑 cmd_bypass（覆盖会改系统的动作），确认默认/自定义 DNS 都落到 network.lan.dns
+need_yes() { return 0; }
+ensure_conf() { :; }
+backup_once() { :; }
+reload_all() { return 0; }
+disable_wan() { :; }
+set_bypass_lan_firewall() { :; }
+commit_all() { :; }
+ping() { return 0; }
+reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
+cmd_bypass 192.168.2.1 192.168.2.10 >/dev/null
+eq "cmd_bypass 默认 DNS" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
+eq "cmd_bypass 保留掩码" "$(uci -q get network.lan.netmask)" "255.255.255.0"
+reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
+cmd_bypass 192.168.2.1 192.168.2.10 "1.1.1.1, 8.8.8.8" >/dev/null
+eq "cmd_bypass 自定义多个 DNS" "$(uci -q get network.lan.dns)" "1.1.1.1 8.8.8.8"
+reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
+if ( cmd_bypass 192.168.2.1 192.168.2.10 "not-an-ip" >/dev/null 2>&1 ); then
+	fail "cmd_bypass 放过了非法 DNS 参数"
+fi
+# 向导本机地址留空用 "-" 占位，后端要能自动挑空闲并保留自定义 DNS
+pick_free_lan() { echo "192.168.2.20"; }
+reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
+cmd_setup bypass 192.168.2.1 - "1.1.1.1" >/dev/null
+eq "setup bypass '-' 自动挑地址" "$(uci -q get network.lan.ipaddr)" "192.168.2.20"
+eq "setup bypass '-' 写自定义 DNS" "$(uci -q get network.lan.dns)" "1.1.1.1"
+reset_db "network.lan.ipaddr=192.168.2.10/24" "network.lan.netmask=255.255.255.0"
+cmd_setup bypass 192.168.2.1 192.168.2.10 "" >/dev/null
+eq "setup bypass 空 DNS 用阿里默认" "$(uci -q get network.lan.dns)" "223.5.5.5 223.6.6.6"
+
+echo "OK: netmode LAN 掩码 / 旁路由 DNS 回归测试通过"

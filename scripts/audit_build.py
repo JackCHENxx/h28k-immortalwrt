@@ -172,6 +172,7 @@ for path in [
     kit / "package/luci-app-netmode/root/usr/bin/netmode",
     kit / "files/overlay/etc/uci-defaults/99-h28k-tuning",
     kit / "files/overlay/etc/init.d/netmode-luci-cmds",
+    kit / "files/common/etc/uci-defaults/99-h28k-upgrade-pref",
 ]:
     cmd = ["bash", "-n", str(path)] if path.suffix == ".sh" or path.name == "build.sh" else ["sh", "-n", str(path)]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -238,6 +239,39 @@ if nm.count("sync_dhcp_pool") < 5:
     fail("netmode：sync_dhcp_pool 没有接到 lanip/router/setup/dhcp on 上")
 if "/^0[0-9]/" not in nm:
     fail("netmode：is_ipv4 没拒绝前导零（192.168.1.010 会导致 LAN 起不来）")
+if 'DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"' not in nm:
+    fail("netmode：旁路由默认 DNS 不是阿里 DNS（223.5.5.5 223.6.6.6）")
+if "normalize_dns_list()" not in nm:
+    fail("netmode：缺旁路由 DNS 校验/归一化函数")
+if 'uci -q set network.lan.dns="$dns"' not in nm:
+    fail("netmode：旁路由没有写入可配置 DNS（仍写死上游）")
+
+# 网络向导一级菜单 + 旁路由 DNS 输入框（前端）
+menu_txt = read(kit / "package/luci-app-netmode/root/usr/share/luci/menu.d/luci-app-netmode.json")
+if '"admin/netmode"' not in menu_txt:
+    fail("luci-app-netmode 菜单：网络向导应放在一级菜单 admin/netmode")
+if '"admin/network/netmode"' in menu_txt:
+    fail("luci-app-netmode 菜单：网络向导仍挂在 Network 二级菜单")
+guide_txt = read(kit / "package/luci-app-netmode/htdocs/luci-static/resources/view/netmode/guide.js")
+if "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" not in guide_txt:
+    fail("网络向导页：旁路由默认 DNS 不是阿里 DNS")
+if "DNS 服务器" not in guide_txt or "['setup', 'bypass', up, ip || '-', dns]" not in guide_txt:
+    fail("网络向导页：旁路由参数页没有 DNS 输入框或没有传给后端")
+ok("网络向导一级菜单 / 旁路由 DNS 默认阿里 / 前端传参检查完成")
+
+# 首次开机更新检查：预设 attendedsysupgrade=1，避免 attendedsysupgrade 弹窗询问是否检查更新
+pref = kit / "files/common/etc/uci-defaults/99-h28k-upgrade-pref"
+if not pref.exists():
+    fail("缺 files/common/etc/uci-defaults/99-h28k-upgrade-pref（首次开机仍会弹窗问是否检查更新）")
+else:
+    ptxt = read(pref)
+    if not pref.stat().st_mode & 0o111:
+        fail("99-h28k-upgrade-pref 没有执行权限")
+    if "login_check_for_upgrades='1'" not in ptxt:
+        fail("99-h28k-upgrade-pref 没有把 login_check_for_upgrades 设为 1")
+if not (base_files / "etc/uci-defaults/99-h28k-upgrade-pref").exists():
+    fail("adapt.py 没有给当前 variant 投放 99-h28k-upgrade-pref（三版首次开机都会弹窗）")
+ok("首次开机默认开启固件更新检查（无弹窗）检查完成")
 
 # LuCI 一键命令：每次开机由 init 脚本刷新（uci-defaults 只在首次开机跑，升级会漏）
 cmds = kit / "files/overlay/etc/init.d/netmode-luci-cmds"

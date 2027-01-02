@@ -56,8 +56,10 @@ Release 里的 `build-info.txt` 带一行 `fingerprint: <64 位 sha>`（由仓�
 
 - 结论写进 `/etc/h28k-upgrade.status`（`checked / variant / layout / remote / built / last / state`）
 - 发现新构建时记一条 syslog（`logread -e h28k-upgrade`）
-- 带 `luci-app-netmode` 的两版（netmode / experience）在网络向导页顶部出横幅，
+- 带 `luci-app-netmode` 的两版（netmode / experience）在**一级菜单「网络向导」**页顶部出横幅，
   点「立即升级」才下载 + 校验 + `sysupgrade`；纯净版只有 syslog
+- 首次开机由 `/etc/uci-defaults/99-h28k-upgrade-pref` 预设 `attendedsysupgrade.client.login_check_for_upgrades='1'`，
+  三版都不会弹窗问是否检查更新（保持在线检查，只提示不自动刷）
 - 没刷写记录时用 `/etc/h28k-build` 的指纹当基线，刷完把新指纹记在 `/etc/h28k-upgrade.last`
 
 `--check` 永远不刷写。下载失败（没网 / 代理不通）只是当次没结论：保留上一次的状态文件，
@@ -91,7 +93,7 @@ config h28k-upgrade 'main'
 | `custom` | 用 `mirror_url`；`--mirror` 也可直接给 `https://你的前缀` |
 | `<url>` | 任何 `http(s)://` 前缀（`--mirror` / `H28K_MIRROR`） |
 
-LuCI：网络向导页底部「固件更新设置」——下拉选常用加速站（或自定义前缀），「保存」写 uci，
+LuCI：一级菜单「网络向导」页底部「固件更新设置」——下拉选常用加速站（或自定义前缀），「保存」写 uci，
 「立即检查」手动跑一次 `--check` 并刷新顶部横幅。
 
 - 加速站下载失败会自动回退直连 github.com 再试一次，输出里有一行 `mirror download failed …, retrying direct`

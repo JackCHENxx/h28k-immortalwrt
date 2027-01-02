@@ -10,6 +10,8 @@ var SCRIPT = '/usr/bin/netmode';
 /* 与 /usr/bin/netmode 保持一致：主路由用 OpenWrt 官方 192.168.1.1，
    旁路由本机地址不写死，由后端在上游网段挑空闲（优先 .10） */
 var DEFAULT_LAN_ROUTER = '192.168.1.1';
+/* 旁路由默认 DNS：阿里公共 DNS；可在旁路由参数页改成任意 IPv4（空格/逗号分隔多个） */
+var DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6';
 
 /* 视觉参照 iStoreOS 网络向导：居中大标题 + 三张彩色卡片（白色圆角图标方块 + 白色标题）
    卡片标题一律用自绘 class，不用主题的 h3（Argon 等主题会给 h3 浅色底，白字会消失） */
@@ -162,6 +164,16 @@ function ustr(v) {
 	return (v == null) ? '' : String(v).trim();
 }
 
+/* uci list（如 network.lan.dns）可能读成数组，拼成空格分隔字符串 */
+function uliststr(v) {
+	if (Array.isArray(v)) return v.join(' ').trim();
+	return ustr(v);
+}
+
+function dnsList(s) {
+	return String(s || '').replace(/,/g, ' ').trim().split(/\s+/).filter(function(x) { return !!x; });
+}
+
 function prefixToMask(n) {
 	n = parseInt(n, 10);
 	if (!(n >= 0 && n <= 32)) return '';
@@ -301,6 +313,7 @@ return view.extend({
 		this.hasUpgrade = (res[7] === true);
 		this.mode = ustr(uci.get('netmode', 'mode', 'mode')) || 'router';
 		this.upstream = ustr(uci.get('netmode', 'mode', 'upstream')) || this.detect;
+		this.lanDns = uliststr(uci.get('network', 'lan', 'dns'));
 
 		var lanParts = ustr(uci.get('network', 'lan', 'ipaddr')).split('/');
 		this.lanip = lanParts[0] || DEFAULT_LAN_ROUTER;
@@ -315,6 +328,10 @@ return view.extend({
 		this.bypassLanDefault = (this.mode === 'bypass' && this.lanip)
 			? this.lanip
 			: '';
+		/* DNS：已是旁路由且配过就保留现值，否则默认阿里 DNS（223.5.5.5 / 223.6.6.6） */
+		this.bypassDnsDefault = (this.mode === 'bypass' && this.lanDns)
+			? this.lanDns
+			: DEFAULT_BYPASS_DNS;
 		/* 主路由参数页预填：默认 .1；已在主路由则保留现址 */
 		this.routerLanDefault = (this.mode === 'router' && this.lanip)
 			? this.lanip
@@ -532,11 +549,14 @@ return view.extend({
 		if (kind == 'bypass') {
 			var upInput = textInput(self.upstream || self.detect || '', _('主路由 LAN IP，如 192.168.1.1'));
 			var ipInput = textInput(self.bypassLanDefault, _('留空＝自动挑空闲（优先 .10）'));
+			var dnsInput = textInput(self.bypassDnsDefault, DEFAULT_BYPASS_DNS);
 
 			body.push(field(_('主路由地址'), upInput,
-				_('主路由的 LAN IP。旁路由模式下，本机网关与 DNS 都指向它。')));
+				_('主路由的 LAN IP。旁路由模式下，本机网关指向它。')));
 			body.push(field(_('本机地址'), ipInput,
 				_('留空即可：会在主路由网段里挑一个没人用的地址（优先 .10，退 .20/.30…）。')));
+			body.push(field(_('DNS 服务器'), dnsInput,
+				_('默认阿里 DNS（223.5.5.5 / 223.6.6.6），可改为自定义 DNS；多个用空格或逗号分隔。')));
 
 			subTitle = _('填写主路由地址，本机地址可留空自动挑');
 			argsHint = _('应用后：本机 DHCP 关闭，WAN 禁用，LAN 开启 masq（回程经本机）。') +
@@ -544,7 +564,9 @@ return view.extend({
 
 			self._apply = function() {
 				var up = (upInput.value || '').trim(),
-				    ip = (ipInput.value || '').trim();
+				    ip = (ipInput.value || '').trim(),
+				    dnsRaw = (dnsInput.value || '').trim() || DEFAULT_BYPASS_DNS,
+				    dnsArr = dnsList(dnsRaw);
 
 				if (!hostIpv4ok(up)) { notify(_('主路由地址不是可用的 IPv4'), 'error'); return; }
 				if (ip) {
@@ -555,11 +577,16 @@ return view.extend({
 						return;
 					}
 				}
+				if (!dnsArr.length || !dnsArr.every(hostIpv4ok)) {
+					notify(_('DNS 服务器不是可用的 IPv4（可填多个，用空格或逗号分隔）'), 'error');
+					return;
+				}
+				var dns = dnsArr.join(' ');
 				if (!confirm(_('将把本机配为旁路由（本机 ') + (ip || _('自动挑空闲')) +
-				    _('，上游 ') + up + _('），继续？'))) return;
+				    _('，上游 ') + up + _('，DNS ') + dns + _('），继续？'))) return;
 
-				return self.apply(ip ? [ 'setup', 'bypass', up, ip ] : [ 'setup', 'bypass', up ],
-					kind, true);
+				/* 本机地址留空时用 '-' 占位，确保 DNS 作为第 4 个参数稳定传给后端 */
+				return self.apply([ 'setup', 'bypass', up, ip || '-', dns ], kind, true);
 			};
 		} else if (kind == 'dhcp') {
 			var dIp = textInput(self.routerLanDefault, DEFAULT_LAN_ROUTER);
@@ -641,6 +668,7 @@ return view.extend({
 				var m = /已挑空闲地址\s*([0-9.]+)/.exec(out || '') ||
 				        /本机地址\s*:\s*([0-9.]+)/.exec(out || '');
 				self.lanip = args[3] || (m ? m[1] : '') || self.lanip;
+				self.lanDns = args[4] || self.lanDns;
 			}
 			else if (kind === 'dhcp')
 				self.lanip = args[2] || DEFAULT_LAN_ROUTER;
@@ -675,7 +703,9 @@ return view.extend({
 		if (kind == 'bypass') {
 			next = _('下一步：在主路由的 DHCP 设置里，把下发的「网关」和「DNS」改成 ') +
 				self.lanip +
-				_('（或只改需要走这台设备的终端）。防火墙已设 LAN masq，回程经本机。');
+				_('（或只改需要走这台设备的终端）。本机上游 DNS：') +
+				(self.lanDns || DEFAULT_BYPASS_DNS) +
+				_('。防火墙已设 LAN masq，回程经本机。');
 		} else {
 			next = _('下一步：把光猫/上级设备的网线接在 WAN 口（') + self.wanDev +
 				_('），终端连 LAN 口即可上网。');

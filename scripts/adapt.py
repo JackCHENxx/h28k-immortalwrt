@@ -134,15 +134,13 @@ def set_case_occurrence(n):
     prepend_case_arm._occurrence = n
 
 
-def install_extras():
-    """体验版附加件：netmode / wgctl / 调优 / OpenClash guard，作为 base-files overlay 投放。"""
+def copy_base_overlay(src_root):
+    """把一套 overlay 文件拷进 target/linux/rockchip/armv8/base-files。"""
     target = os.path.join(SRC, "target/linux/rockchip")
-    overlay_src = os.path.join(KIT, "files/overlay")
-    tuning_dst = os.path.join(target, "armv8/base-files/etc/uci-defaults/99-h28k-tuning")
-    for root, _dirs, files in os.walk(overlay_src):
+    for root, _dirs, files in os.walk(src_root):
         for f in files:
             src_file = os.path.join(root, f)
-            rel = os.path.relpath(src_file, overlay_src)
+            rel = os.path.relpath(src_file, src_root)
             dst_file = os.path.join(target, "armv8/base-files", rel)
             os.makedirs(os.path.dirname(dst_file), exist_ok=True)
             if os.path.islink(src_file):
@@ -152,6 +150,14 @@ def install_extras():
                 continue
             shutil.copyfile(src_file, dst_file)
             os.chmod(dst_file, 0o755 if os.access(src_file, os.X_OK) else 0o644)
+
+
+def install_extras():
+    """体验版附加件：netmode / wgctl / 调优 / OpenClash guard，作为 base-files overlay 投放。"""
+    target = os.path.join(SRC, "target/linux/rockchip")
+    overlay_src = os.path.join(KIT, "files/overlay")
+    tuning_dst = os.path.join(target, "armv8/base-files/etc/uci-defaults/99-h28k-tuning")
+    copy_base_overlay(overlay_src)
     note("已投放体验版附加件: " + os.path.relpath(tuning_dst, SRC))
 
 
@@ -269,6 +275,11 @@ def main():
     else:
         note("默认版：不投放任何自研脚本（netmode / wgctl / 调优）")
 
+    # 三版通用：首次开机预设 attendedsysupgrade 检查更新=开，避免状态页弹窗问 Yes/No
+    copy_base_overlay(os.path.join(KIT, "files/common"))
+    upgrade_pref_dst = os.path.join(target, "armv8/base-files/etc/uci-defaults/99-h28k-upgrade-pref")
+    note("已投放首次开机更新检查预设: " + os.path.relpath(upgrade_pref_dst, SRC))
+
     legacy = os.path.join(SRC, "package", "luci-app-h28k-mode")
     if os.path.isdir(legacy):
         shutil.rmtree(legacy)
@@ -322,6 +333,8 @@ def main():
         "variant 标记": read(var_dst).strip() == args.variant,
         "指纹标记": (not args.fingerprint) or read(build_dst).strip() == args.fingerprint,
         "每日检查 cron": "/usr/bin/fw-upgrade.sh --check" in read(cron_dst),
+        "首次开机默认检查更新": os.access(upgrade_pref_dst, os.X_OK)
+            and "login_check_for_upgrades='1'" in read(upgrade_pref_dst),
     }
     if args.with_extras:
         checks["附加件已投放"] = os.access(tuning_dst, os.X_OK)

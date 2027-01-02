@@ -103,13 +103,13 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
 
 ## 角色切换（手动）
 
-角色切换版与全功能版带 `luci-app-netmode`：LuCI → 网络 → **网络向导**，三张卡片 + 一个「自动检测并适配」按钮。
+角色切换版与全功能版带 `luci-app-netmode`：LuCI 一级菜单 **网络向导**（`/cgi-bin/luci/admin/netmode`），三张卡片 + 一个「自动检测并适配」按钮。旁路由参数页可以自填 DNS，默认是阿里 DNS（`223.5.5.5` / `223.6.6.6`，多个用空格或逗号分隔）。
 
 | 卡片 | 做什么 | 命令 |
 | --- | --- | --- |
 | 宽带拨号连接 | WAN 走 PPPoE 拨号，本机做主路由（LAN `192.168.1.1` + DHCP + NAT） | `netmode setup pppoe <账号> <密码>` |
 | 连接现有路由器 | WAN 自动获取上级地址，本机做主路由 | `netmode --yes router` |
-| 配置为旁路由 | 探测上游网关 → 同网段挑空闲地址（优先 `.10`）→ 关 DHCP/RA、禁 WAN、LAN 侧 masq | `netmode --yes bypass [主路由IP] [本机IP]` |
+| 配置为旁路由 | 探测上游网关 → 同网段挑空闲地址（优先 `.10`）→ 关 DHCP/RA、禁 WAN、LAN 侧 masq；DNS 默认阿里、可自定义 | `netmode --yes bypass [主路由IP] [本机IP] [DNS]` |
 
 不确定选哪个时点「自动检测并适配」（`netmode --yes auto`）：看 WAN 有没有插线、LAN 口有没有别的主路由在发 DHCP，自己决定走主路由还是旁路由，判断不了就不改，改完自检不过自动回滚。
 
@@ -152,6 +152,9 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
 | 5 | `board.d/01_leds`、`hotplug.d/net/40-net-smp-affinity` | WAN/LAN LED、eth0/eth1 绑核 |
 | 6 | `package/boot/uboot-rockchip` | U-Boot 目标 + 板级补丁（与 OpenWrt 主线逐字节一致） |
 
+三版还会统一投放 `/etc/uci-defaults/99-h28k-upgrade-pref`：首次开机把
+`attendedsysupgrade.client.login_check_for_upgrades` 预设为 `1`，打开状态页不再弹窗询问是否检查更新（保持在线检查）。
+
 `adapt.py` 按结构定位（不靠相邻字符串），幂等，重复执行只跳过；上游哪天自己收录了 H28K，脚本会
 **停下要求人工合并**，确认沿用本套件才加 `--force`。
 
@@ -161,7 +164,8 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
   与 Release 里 `build-info.txt` 一致就跳过编译。强制重编：手动触发勾 `force`。
 - **发布前镜像自检**（`scripts/verify_image.sh`，对两个 layout 各跑一遍）：U-Boot 在 sector 64、dtb 是 `hinlink_h28k`、
   rootfs 分区大小（`emmc` 4096MB / `sd8g` 8192MB）、`/usr/bin/netmode` 在三版里的有无、写 LAN 地址必须统一走
-  `set_lan_ipv4` 并落 `netmask`、默认 DHCP 池、apk 源里 `video` 已注释、必要包齐全。任何一项不符，Release 不发。
+  `set_lan_ipv4` 并落 `netmask`、旁路由 DNS 默认阿里可自定义、网络向导在一级菜单 `admin/netmode`、
+  首次开机更新检查预设、默认 DHCP 池、apk 源里 `video` 已注释、必要包齐全。任何一项不符，Release 不发。
   工作流 preflight 还会先跑 `scripts/test_netmode.sh`（离线 mock `uci` 的掩码回归测试）。
 - **盯上游收编进度**：`./scripts/check-upstream-device.py`（退出码 0=未支持 / 10=已支持 / 12=疑似改名 / 3=取不到数据），
   `watch-upstream.yml` 每天跑一次，命中就开 issue。仓库 60 天无提交时 GitHub 会暂停定时任务，手动跑一次即恢复。
