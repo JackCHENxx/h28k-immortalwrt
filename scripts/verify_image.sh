@@ -161,6 +161,8 @@ if [ "$EXPECT_NETMODE" = 1 ]; then
 		|| fail "网络向导页没有默认阿里 DNS 或缺少 DNS 输入框"
 	grep -q "DNS 服务器" "$WORK/guide.txt" \
 		|| fail "网络向导页没有旁路由 DNS 配置项"
+	grep -qF "args[3] !== '-'" "$WORK/guide.txt" \
+		|| fail "网络向导页会把留空占位符 '-' 当成最终 IP"
 fi
 	debugfs -R "cat /usr/bin/netmode" "$WORK/rootfs.ext4" 2>/dev/null > "$WORK/netmode.txt" || true
 	grep -q "DEFAULT_LAN_ROUTER=192.168.1.1" "$WORK/netmode.txt" \

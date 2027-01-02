@@ -313,7 +313,7 @@ return view.extend({
 		this.hasUpgrade = (res[7] === true);
 		this.mode = ustr(uci.get('netmode', 'mode', 'mode')) || 'router';
 		this.upstream = ustr(uci.get('netmode', 'mode', 'upstream')) || this.detect;
-		this.lanDns = uliststr(uci.get('network', 'lan', 'dns'));
+		this.lanDns = dnsList(uliststr(uci.get('network', 'lan', 'dns'))).join(' ');
 
 		var lanParts = ustr(uci.get('network', 'lan', 'ipaddr')).split('/');
 		this.lanip = lanParts[0] || DEFAULT_LAN_ROUTER;
@@ -658,6 +658,7 @@ return view.extend({
 
 	apply: function(args, kind, ipChanged) {
 		var self = this;
+		var oldLanip = self.lanip;
 		notify(_('正在应用，网络会短暂中断…'));
 
 		return run(args).then(function(out) {
@@ -667,7 +668,7 @@ return view.extend({
 			if (kind === 'bypass') {
 				var m = /已挑空闲地址\s*([0-9.]+)/.exec(out || '') ||
 				        /本机地址\s*:\s*([0-9.]+)/.exec(out || '');
-				self.lanip = args[3] || (m ? m[1] : '') || self.lanip;
+				self.lanip = (args[3] && args[3] !== '-') ? args[3] : ((m ? m[1] : '') || self.lanip);
 				self.lanDns = args[4] || self.lanDns;
 			}
 			else if (kind === 'dhcp')
@@ -678,7 +679,7 @@ return view.extend({
 			self.mode = (kind == 'bypass') ? 'bypass' : 'router';
 			self.paint('done', kind);
 
-			if (ipChanged) {
+			if (ipChanged && self.lanip && self.lanip !== oldLanip) {
 				notify(_('本机地址已改变，请用新地址重新访问'), 'warning');
 				window.setTimeout(function() {
 					var proto = (location.protocol === 'https:') ? 'https://' : 'http://',

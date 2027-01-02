@@ -116,6 +116,9 @@ fi
 if normalize_dns_list '' >/dev/null 2>&1; then
 	fail "normalize_dns_list 放过了空列表"
 fi
+if normalize_dns_list '223.5.5.5 *' >/dev/null 2>&1; then
+	fail "normalize_dns_list 放过了通配符/非法项（可能发生了 glob 展开）"
+fi
 grep -qF 'uci -q set network.lan.dns="$dns"' "$SRC" \
 	|| fail "cmd_bypass 没有把用户/默认 DNS 写进 network.lan.dns"
 grep -qF 'dns="${3:-$DEFAULT_BYPASS_DNS}"' "$SRC" \

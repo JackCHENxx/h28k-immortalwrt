@@ -184,14 +184,19 @@ set_lan_ipv4() {
 }
 wan_dev() { uci -q get network.wan.device 2>/dev/null || echo ""; }
 
-# DNS 列表：支持逗号或空格分隔，逐个校验为可用 IPv4 主机地址，输出空格分隔
+# DNS 列表：支持逗号或空格分隔，逐个校验为可用 IPv4 主机地址，输出空格分隔（UCI 规范格式）
 normalize_dns_list() {
-	local raw d out=""
+	local raw d out="" had_noglob=0
+	case $- in *f*) had_noglob=1 ;; *) set -f ;; esac
 	raw=$(printf '%s' "$1" | tr ',' ' ')
 	for d in $raw; do
-		is_host_ipv4 "$d" || return 1
+		if ! is_host_ipv4 "$d"; then
+			[ "$had_noglob" = 1 ] || set +f
+			return 1
+		fi
 		out="${out:+$out }$d"
 	done
+	[ "$had_noglob" = 1 ] || set +f
 	[ -n "$out" ] || return 1
 	echo "$out"
 }

@@ -257,6 +257,8 @@ if "DEFAULT_BYPASS_DNS = '223.5.5.5 223.6.6.6'" not in guide_txt:
     fail("网络向导页：旁路由默认 DNS 不是阿里 DNS")
 if "DNS 服务器" not in guide_txt or "['setup', 'bypass', up, ip || '-', dns]" not in guide_txt:
     fail("网络向导页：旁路由参数页没有 DNS 输入框或没有传给后端")
+if "args[3] !== '-'" not in guide_txt:
+    fail("网络向导页：本机地址留空自动挑地址时，不能把占位符 '-' 当成最终 IP")
 ok("网络向导一级菜单 / 旁路由 DNS 默认阿里 / 前端传参检查完成")
 
 # 首次开机更新检查：预设 attendedsysupgrade=1，避免 attendedsysupgrade 弹窗询问是否检查更新
