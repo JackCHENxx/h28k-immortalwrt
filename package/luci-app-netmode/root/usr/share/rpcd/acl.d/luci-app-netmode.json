@@ -1,0 +1,22 @@
+{
+	"luci-app-netmode": {
+		"description": "网络向导与 WireGuard 设置：执行 netmode / wgctl / fw-upgrade，读写 network / dhcp / firewall / netmode / h28k-upgrade 配置",
+		"read": {
+			"file": {
+				"/usr/bin/netmode": [ "exec" ],
+				"/usr/bin/wgctl": [ "exec" ],
+				"/usr/bin/fw-upgrade.sh": [ "exec", "read" ],
+				"/etc/h28k-upgrade.status": [ "read" ]
+			},
+			"uci": [ "network", "dhcp", "firewall", "netmode", "h28k-upgrade" ]
+		},
+		"write": {
+			"file": {
+				"/usr/bin/netmode": [ "exec" ],
+				"/usr/bin/wgctl": [ "exec" ],
+				"/usr/bin/fw-upgrade.sh": [ "exec" ]
+			},
+			"uci": [ "network", "dhcp", "firewall", "netmode", "h28k-upgrade" ]
+		}
+	}
+}

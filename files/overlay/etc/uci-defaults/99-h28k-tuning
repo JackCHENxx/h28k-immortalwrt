@@ -1,0 +1,70 @@
+#!/bin/sh
+# H28K 首次开机调优（只跑一次，之后由 UCI 生效）
+# 仅对 HINLINK H28K 生效，其它板子直接退出。
+. /lib/functions.sh
+[ "$(board_name)" = "hinlink,h28k" ] || exit 0
+
+# 1) 默认网段 192.168.1.1/24 已经写进 board.json（board.d/02_network 的 ipaddr），
+#    开机由 config_generate 直接生成，这里只补 DHCP 池。
+#    （本脚本只在首次开机 /overlay 重置时跑；已刷过旧固件的设备升级不会重跑。）
+# DHCP 池对齐 EdgeRouter (EdgeOS)：.38-.243（206 个），租期 24h
+uci -q set dhcp.lan.start='38'
+uci -q set dhcp.lan.limit='206'
+uci -q set dhcp.lan.leasetime='24h'
+
+# 2) zram：按实际内存自适应（2GB→1536MB，4GB→3072MB），兼容 2/4GB 两种板子。
+#    lzo-rle 是这版内核的默认压缩算法（约 2~2.5:1），zram 只是容量上限，不预占内存；
+#    priority 100 高于任何磁盘 swap。
+mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null)
+if [ "${mem_kb:-0}" -ge 3500000 ]; then
+	zram_mb=3072; zram_cap_mb=2048
+else
+	zram_mb=1536; zram_cap_mb=1024
+fi
+uci -q set system.@system[0].zram_size_mb="$zram_mb"
+uci -q set system.@system[0].zram_priority='100'
+
+# 3) 有 zram 时更积极换出冷数据，热点数据仍留在物理内存
+echo 'vm.swappiness=80' > /etc/sysctl.d/90-h28k-zram.conf
+sysctl -qw vm.swappiness=80 2>/dev/null
+
+# 4) 四核 A53：把网卡中断/软中断分摊到多核，并启用软件快速路径
+#    （若之后用 SQM/QoS 流控，请在 网络-防火墙 里关掉 flow offloading）
+uci -q set network.globals='globals'
+uci -q set network.@globals[0].packet_steering='1'
+# flow offloading 由 fw4 的 defaults 控制，不是 network.globals（fw3 时代的老键）
+uci -q set firewall.@defaults[0].flow_offloading='1'
+uci -q set firewall.@defaults[0].fullcone='1'
+
+# 5) 主路由/旁路由模式状态（确保配置文件存在，uci 才写得进去）
+#    upstream 不预置假地址：留空，由 netmode detect/probe 或用户在向导里填
+touch /etc/config/netmode
+uci -q set netmode.mode='mode'
+uci -q set netmode.@mode[0].mode='router'
+# 开机自动适配默认关闭：判断错就是失联，必须用户自己 netmode auto enable 才开
+uci -q set netmode.@mode[0].auto='0'
+
+# 6) 在 LuCI「系统 → 自定义命令」里预置一键按钮（luci-app-commands）
+#    注册逻辑放在 /etc/init.d/netmode-luci-cmds，首次开机和以后每次开机都会刷新，
+#    这样升级固件保留配置时旧按钮也会被更新（不会出现"点了没反应"）。
+if [ -x /etc/init.d/netmode-luci-cmds ]; then
+	/etc/init.d/netmode-luci-cmds start >/dev/null 2>&1
+	/etc/init.d/netmode-luci-cmds enable >/dev/null 2>&1
+fi
+
+uci -q commit firewall
+uci -q commit system
+uci -q commit network
+uci -q commit dhcp
+uci -q commit netmode
+uci -q commit luci
+
+# 7) zram 服务默认不开机自启，这里补上并当场启动，不用等重启
+if [ -x /etc/init.d/zram ]; then
+	/etc/init.d/zram enable
+	/etc/init.d/zram start >/dev/null 2>&1
+	# 上限保护：压缩后最多占内存的一半（2GB→1GB，4GB→2GB），避免极端不可压数据把内存吃穿
+	[ -e /sys/block/zram0/mem_limit ] && echo $((zram_cap_mb * 1024 * 1024)) > /sys/block/zram0/mem_limit 2>/dev/null
+fi
+
+exit 0

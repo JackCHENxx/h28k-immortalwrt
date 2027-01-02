@@ -1,0 +1,3 @@
+config h28k-upgrade 'main'
+	option mirror 'off'
+	option mirror_url ''

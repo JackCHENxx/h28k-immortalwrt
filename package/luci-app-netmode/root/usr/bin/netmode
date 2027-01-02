@@ -1,0 +1,998 @@
+#!/bin/sh
+# 主路由 / 旁路由一键切换 + 网络向导后端
+#
+# 用法：
+#   netmode status
+#   netmode bypass [主路由IP] [本机IP]     # 不指定则自动探测上游、在同网段挑空闲地址
+#   netmode router [本机IP]                # 默认恢复 OpenWrt 官方 192.168.1.1
+#   netmode lanip <IP>
+#   netmode dhcp on|off
+#   netmode detect
+#   netmode setup bypass <主路由IP> [本机IP]
+#   netmode setup dhcp [本机IP]
+#   netmode setup pppoe <账号> <密码> [本机IP]
+#   netmode restore [时间戳]
+#   netmode backups
+#
+# 环境变量：
+#   NETMODE_YES=1          跳过交互确认（LuCI / setup 自动设置）
+#   NETMODE_KEEP_LANIP=1   router 时不强制改回 192.168.1.1
+
+# /lib/functions.sh 缺失时不要让整个脚本静默退出（dash 对 . 失败会 exit 2）
+[ -f /lib/functions.sh ] && . /lib/functions.sh
+
+CONF=netmode
+# 主路由模式沿用 OpenWrt 官方默认 LAN 地址，不自己发明网段
+DEFAULT_LAN_ROUTER=192.168.1.1
+# 旁路由本机地址不写死（见 pick_free_lan：在上游网段挑空闲，优先 .10）
+BACKUP=/etc/netmode-backup
+BACKUP_KEEP=5
+
+# ---------------------------------------------------------------------------
+# 日志 / 确认
+# ---------------------------------------------------------------------------
+
+log() { logger -t netmode "$*" 2>/dev/null || true; }
+
+die() {
+	echo "错误: $*" >&2
+	log "error: $*"
+	exit 1
+}
+
+need_yes() {
+	[ "${NETMODE_YES:-0}" = "1" ] && return 0
+	# 非交互环境（LuCI / 脚本 / cron）没有确认通道：必须显式声明 NETMODE_YES=1，
+	# 否则拒绝执行，避免"以为有确认、其实没有"。
+	[ -t 0 ] || { echo "错误: 非交互环境请在命令前加 NETMODE_YES=1" >&2; log "refused: no tty and NETMODE_YES unset"; return 1; }
+	printf '%s [y/N] ' "$1" >&2
+	read -r a || return 1
+	case "$a" in y|Y|yes|YES) return 0 ;; *) echo "已取消"; return 1 ;; esac
+}
+
+# ---------------------------------------------------------------------------
+# 校验
+# ---------------------------------------------------------------------------
+
+is_ipv4() {
+	[ -n "$1" ] || return 1
+	printf '%s\n' "$1" | awk -F. '{
+		if (NF != 4) exit 1
+		for (i = 1; i <= 4; i++) {
+			# 必须纯十进制：拒绝 010 这种前导零（inet_pton 会报错，inet_aton 会当八进制）
+			if ($i !~ /^[0-9]+$/ || $i ~ /^0[0-9]/ || $i+0 > 255) exit 1
+		}
+		exit 0
+	}'
+}
+
+is_host_ipv4() {
+	is_ipv4 "$1" || return 1
+	case "$1" in
+		0.0.0.0|255.255.255.255) return 1 ;;
+		127.*) return 1 ;;
+		22[4-9].*|23[0-9].*) return 1 ;;
+	esac
+	echo "$1" | awk -F. '{
+		if ($4+0 < 1 || $4+0 > 254) exit 1
+		exit 0
+	}'
+}
+
+is_pppoe_user() {
+	[ -n "$1" ] && [ "${#1}" -le 64 ] || return 1
+	echo "$1" | grep -Eq '^[A-Za-z0-9@._+:-]+$'
+}
+
+is_pppoe_pass() {
+	[ -n "$1" ] && [ "${#1}" -le 128 ] || return 1
+	printf '%s' "$1" | grep -Eq '^[[:print:]]+$' || return 1
+	printf '%s' "$1" | grep -q '[[:cntrl:]]' && return 1
+	return 0
+}
+
+# 掩码必须是连续掩码（255.255.255.192 这种），否则按位数算前缀没有意义
+is_valid_mask() {
+	awk -v m="$1" 'BEGIN {
+		n = split(m, M, ".")
+		if (n != 4) exit 1
+		mv = 0
+		for (i = 1; i <= 4; i++) {
+			if (M[i] !~ /^[0-9]+$/ || M[i]+0 > 255) exit 1
+			mv = mv * 256 + M[i]
+		}
+		for (k = 0; k <= 32; k++)
+			if (mv == 4294967295 - (2 ^ (32 - k) - 1)) exit 0
+		exit 1
+	}'
+}
+
+# 是否 RFC1918 私网地址（判定默认路由能不能当旁路由上游用）
+is_private_v4() {
+	case "${1:-}" in
+		10.*|192.168.*) return 0 ;;
+		172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+	esac
+	return 1
+}
+
+same_subnet() {
+	is_valid_mask "$3" || return 1
+	awk -v a="$1" -v b="$2" -v m="$3" 'BEGIN {
+		split(a, A, "."); split(b, B, "."); split(m, M, ".")
+		p = 0
+		for (i = 1; i <= 4; i++) {
+			v = M[i] + 0
+			while (v > 0) { p += v % 2; v = int(v / 2) }
+		}
+		base = 2 ^ (32 - p)
+		na = 0; nb = 0
+		for (i = 1; i <= 4; i++) { na = na * 256 + A[i]; nb = nb * 256 + B[i] }
+		exit (int(na / base) == int(nb / base)) ? 0 : 1
+	}'
+}
+
+# ---------------------------------------------------------------------------
+# 读写辅助
+# ---------------------------------------------------------------------------
+
+lan_ip() { uci -q get network.lan.ipaddr 2>/dev/null || echo ""; }
+lan_mask() { uci -q get network.lan.netmask 2>/dev/null || echo "255.255.255.0"; }
+wan_dev() { uci -q get network.wan.device 2>/dev/null || echo ""; }
+
+upstream() {
+	uci -q get ${CONF}.@mode[0].upstream 2>/dev/null || echo ""
+}
+
+ensure_conf() {
+	if [ ! -f /etc/config/$CONF ] && [ -f /etc/config/h28k ]; then
+		cp /etc/config/h28k /etc/config/$CONF
+	fi
+	[ -f /etc/config/$CONF ] || touch /etc/config/$CONF
+	if ! uci -q get ${CONF}.@mode[0] >/dev/null 2>&1; then
+		uci -q set ${CONF}.mode=mode
+		uci -q set ${CONF}.@mode[0].mode='router'
+		uci -q commit ${CONF}
+	fi
+}
+
+zone_idx() {
+	local i=0 name
+	while name=$(uci -q get firewall.@zone[$i].name 2>/dev/null); do
+		[ "$name" = "$1" ] && { echo "$i"; return 0; }
+		i=$((i + 1))
+		[ "$i" -ge 32 ] && break
+	done
+	echo ""
+}
+
+ensure_forward() {
+	local i=0 sec src dst
+	while sec=$(uci -q get firewall.@forwarding[$i] 2>/dev/null); do
+		src=$(uci -q get firewall.@forwarding[$i].src)
+		dst=$(uci -q get firewall.@forwarding[$i].dest)
+		[ "$src" = "$1" ] && [ "$dst" = "$2" ] && return 0
+		i=$((i + 1))
+		[ "$i" -ge 64 ] && break
+	done
+	sec=$(uci add firewall forwarding)
+	uci -q set firewall.$sec.src="$1"
+	uci -q set firewall.$sec.dest="$2"
+}
+
+detect_mode() {
+	local ignore wan_dis gw
+	ignore=$(uci -q get dhcp.lan.ignore 2>/dev/null)
+	wan_dis=$(uci -q get network.wan.disabled 2>/dev/null)
+	gw=$(uci -q get network.lan.gateway 2>/dev/null)
+	if [ "$ignore" = "1" ] && { [ "$wan_dis" = "1" ] || [ -n "$gw" ]; }; then
+		echo bypass
+	else
+		echo router
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# 备份 / 恢复
+# ---------------------------------------------------------------------------
+
+backup_once() {
+	mkdir -p "$BACKUP" "$BACKUP/history" || {
+		echo "警告: 无法创建备份目录 $BACKUP（磁盘满或只读），本次改动没有回滚点" >&2
+		log "backup mkdir failed"
+		return 0
+	}
+	chmod 700 "$BACKUP" 2>/dev/null || true
+
+	if [ ! -f "$BACKUP/created" ]; then
+		for f in network dhcp firewall netmode; do
+			[ -f "/etc/config/$f" ] || continue
+			cp -a "/etc/config/$f" "$BACKUP/$f"
+			chmod 600 "$BACKUP/$f" 2>/dev/null || true
+		done
+		date '+%Y-%m-%d %H:%M:%S' > "$BACKUP/created"
+		chmod 600 "$BACKUP/created" 2>/dev/null || true
+		echo "已备份原始网络配置到 $BACKUP"
+		log "initial backup created"
+	fi
+
+	local ts
+	ts=$(date +%Y%m%d%H%M%S)
+	for f in network dhcp firewall netmode; do
+		[ -f "/etc/config/$f" ] || continue
+		cp -a "/etc/config/$f" "$BACKUP/history/${f}.${ts}"
+		chmod 600 "$BACKUP/history/${f}.${ts}" 2>/dev/null || true
+	done
+	ls -1t "$BACKUP/history"/network.* 2>/dev/null | tail -n +"$((BACKUP_KEEP + 1))" | while read -r old; do
+		base=${old##*/network.}
+		rm -f "$BACKUP/history/network.$base" \
+			"$BACKUP/history/dhcp.$base" \
+			"$BACKUP/history/firewall.$base" \
+			"$BACKUP/history/netmode.$base"
+	done
+}
+
+cmd_backups() {
+	echo "原始备份: $([ -f "$BACKUP/created" ] && cat "$BACKUP/created" || echo 无)"
+	echo "历史快照:"
+	ls -1t "$BACKUP/history"/network.* 2>/dev/null | while read -r f; do
+		echo "  ${f##*/network.}"
+	done || echo "  (无)"
+}
+
+cmd_restore() {
+	local ts="$1" src
+	if [ -n "$ts" ]; then
+		src="$BACKUP/history"
+		[ -f "$src/network.$ts" ] || die "找不到快照 $ts（用 netmode backups 查看）"
+		for f in network dhcp firewall; do
+			[ -f "$src/${f}.$ts" ] || die "快照 $ts 不完整：缺少 ${f}"
+		done
+		for f in network dhcp firewall netmode; do
+			if [ -f "$src/${f}.$ts" ]; then
+				cp -a "$src/${f}.$ts" "/etc/config/$f"
+			elif [ "$f" = "netmode" ]; then
+				rm -f /etc/config/netmode
+			fi
+		done
+		log "restored snapshot $ts"
+		echo "已恢复快照 $ts"
+	else
+		[ -d "$BACKUP" ] && [ -f "$BACKUP/network" ] || die "没有可用的原始备份（$BACKUP）"
+		for f in dhcp firewall; do
+			[ -f "$BACKUP/$f" ] || die "原始备份不完整：缺少 $f"
+		done
+		for f in network dhcp firewall netmode; do
+			if [ -f "$BACKUP/$f" ]; then
+				cp -a "$BACKUP/$f" "/etc/config/$f"
+			elif [ "$f" = "netmode" ]; then
+				rm -f /etc/config/netmode
+			fi
+		done
+		log "restored original backup"
+		echo "已恢复原始备份（备份时间: $(cat "$BACKUP/created" 2>/dev/null || echo 未知)）"
+	fi
+	reload_all || echo "警告: 服务重载可能未完全成功，请检查网络"
+	echo "当前 LAN IP: $(lan_ip)"
+	echo "实际模式: $(detect_mode)"
+}
+
+# ---------------------------------------------------------------------------
+# 公共配置块
+# ---------------------------------------------------------------------------
+
+reload_all() {
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	sleep 1
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/odhcpd restart >/dev/null 2>&1 || true
+	[ -n "$(uci -q get network.lan.ipaddr 2>/dev/null)" ]
+}
+
+set_mode_marker() {
+	ensure_conf
+	uci -q set ${CONF}.@mode[0].mode="$1"
+	[ -n "${2:-}" ] && uci -q set ${CONF}.@mode[0].upstream="$2"
+	uci -q commit ${CONF}
+}
+
+set_router_lan_firewall() {
+	uci -q delete network.lan.gateway
+	uci -q delete network.lan.dns
+	uci -q set dhcp.lan.ignore='0'
+	uci -q set dhcp.lan.dhcpv6='server'
+	uci -q set dhcp.lan.ra='server'
+
+	local lz wz
+	lz=$(zone_idx lan)
+	wz=$(zone_idx wan)
+	# 主路由：LAN 不做 SNAT；WAN 做 NAT；保证 lan→wan
+	[ -n "$lz" ] && {
+		uci -q set firewall.@zone[$lz].masq='0'
+		# 保持内网可转发（OpenWrt 默认多为 ACCEPT）
+		uci -q set firewall.@zone[$lz].forward='ACCEPT'
+	}
+	[ -n "$wz" ] && uci -q set firewall.@zone[$wz].masq='1'
+	ensure_forward lan wan
+}
+
+enable_wan() {
+	[ -n "$(uci -q get network.wan)" ] && uci -q set network.wan.disabled='0'
+	[ -n "$(uci -q get network.wan6)" ] && uci -q set network.wan6.disabled='0'
+	if [ -z "$(uci -q get network.wan6)" ]; then
+		uci -q set network.wan6='interface'
+		uci -q set network.wan6.proto='dhcpv6'
+		uci -q set network.wan6.device='@wan'
+	else
+		uci -q set network.wan6.device='@wan'
+	fi
+	uci -q set network.wan.ipv6='1'
+}
+
+disable_wan() {
+	[ -n "$(uci -q get network.wan)" ] && uci -q set network.wan.disabled='1'
+	[ -n "$(uci -q get network.wan6)" ] && uci -q set network.wan6.disabled='1'
+}
+
+set_bypass_lan_firewall() {
+	local idx
+	idx=$(zone_idx lan)
+	# 单臂旁路由：LAN 进 LAN 出 + SNAT，保证回程走本机（代理/借道更稳）
+	[ -n "$idx" ] && {
+		uci -q set firewall.@zone[$idx].forward='ACCEPT'
+		uci -q set firewall.@zone[$idx].masq='1'
+	}
+}
+
+# 按当前 LAN 地址/掩码重算 DHCP 池。
+# start 是相对网络地址的偏移，limit 是地址个数（dnsmasq 用 ipcalc 拼成 range）。
+# 默认 /24 的结果就是 38/206，与 adapt.py 写进默认配置的池一致；
+# 掩码更小时（/25 /26 /28…）按可用主机数收缩，避免 END 溢出到广播地址。
+sync_dhcp_pool() {
+	local res start limit
+	res=$(awk -v m="$(lan_mask)" -v ip="$(lan_ip)" 'BEGIN {
+		n = split(m, M, ".")
+		if (n != 4) exit 1
+		mv = 0
+		for (i = 1; i <= 4; i++) {
+			if (M[i] !~ /^[0-9]+$/ || M[i]+0 > 255) exit 1
+			mv = mv * 256 + M[i]
+		}
+		p = -1
+		for (k = 0; k <= 32; k++) {
+			if (mv == 4294967295 - (2 ^ (32 - k) - 1)) { p = k; break }
+		}
+		if (p < 0) exit 2                      # 非连续掩码
+		hosts = 2 ^ (32 - p) - 2               # 可用主机数（去掉网络/广播）
+		if (hosts < 8) exit 3                  # 子网太小，不发 DHCP
+		reserve = (hosts >= 254) ? 10 : 2      # 末尾预留
+		start = 38
+		if (start + reserve + 1 > hosts) start = int(hosts / 4)
+		if (start < 2) start = 2
+		limit = hosts - start - reserve
+		# 本机地址若落在池内，把池起点推到它后面
+		nip = split(ip, I, ".")
+		if (nip == 4) {
+			iv = 0
+			for (i = 1; i <= 4; i++) iv = iv * 256 + I[i]
+			net = iv - (iv % 2 ^ (32 - p))
+			off = iv - net
+			if (off >= start && off < start + limit) {
+				start = off + 1
+				limit = hosts - start - reserve
+			}
+		}
+		if (limit < 1) exit 4
+		printf "%d %d", start, limit
+	}' 2>/dev/null)
+	case "$?" in
+		0) ;;
+		3) echo "提示: LAN 掩码 $(lan_mask) 太小（可用主机不足 8 个），未调整 DHCP 池" >&2; return 0 ;;
+		4) echo "提示: 本机地址占满了可用地址，未调整 DHCP 池" >&2; return 0 ;;
+		*) echo "警告: 无法解析 LAN 掩码 $(lan_mask)，DHCP 池保持原值，请手工检查" >&2; log "dhcp pool: bad mask"; return 0 ;;
+	esac
+	start=${res%% *}
+	limit=${res##* }
+	[ -n "$start" ] && [ -n "$limit" ] || return 0
+	uci -q set dhcp.lan.start="$start"
+	uci -q set dhcp.lan.limit="$limit"
+	uci -q set dhcp.lan.leasetime='24h'
+	log "dhcp pool: start=$start limit=$limit mask=$(lan_mask)"
+}
+
+commit_all() {
+	uci -q commit network
+	uci -q commit dhcp
+	uci -q commit firewall
+	uci -q commit ${CONF} 2>/dev/null || true
+}
+
+# 找上游主路由：现有 LAN 网关 → 默认路由网关（只认私网地址，避免把运营商网关当主路由）
+# 找不到就返回 1，由调用方要求用户显式指定，不再瞎猜一个 .254
+pick_upstream() {
+	local gw mask ip
+	ip="${1:-$(lan_ip)}"
+	mask=$(lan_mask)
+	gw=$(uci -q get network.lan.gateway 2>/dev/null)
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && [ "$gw" != "$ip" ]; then
+		echo "$gw"
+		return 0
+	fi
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+	if [ -n "$gw" ] && is_host_ipv4 "$gw" && is_private_v4 "$gw" && [ "$gw" != "$ip" ]; then
+		echo "$gw"
+		return 0
+	fi
+	return 1
+}
+
+# 校验旁路由本机地址（必须已指定，且在 上游 同网段、不与上游相同）
+resolve_bypass_lan() {
+	local ip="$1" up="$2" mask
+	is_host_ipv4 "$ip" || return 1
+	mask=$(lan_mask)
+	is_valid_mask "$mask" || return 1
+	same_subnet "$up" "$ip" "$mask" || return 1
+	[ "$ip" != "$up" ] || return 1
+	echo "$ip"
+}
+
+# ---------------------------------------------------------------------------
+# 子命令
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+	local idx marked actual
+	ensure_conf
+	idx=$(zone_idx lan)
+	marked=$(uci -q get ${CONF}.@mode[0].mode 2>/dev/null || echo '未设置')
+	actual=$(detect_mode)
+
+	echo "====== 当前网络模式（$(board_name 2>/dev/null || echo unknown)）======"
+	echo "标记模式   : $marked"
+	echo "实际模式   : $actual$([ "$marked" != "$actual" ] && echo '  ※ 不一致，以实际为准' || true)"
+	echo "LAN IP     : $(lan_ip)"
+	echo "主路由     : $(upstream)"
+	echo "LAN 网关   : $(uci -q get network.lan.gateway 2>/dev/null || echo '无')"
+	echo "LAN DNS    : $(uci -q get network.lan.dns 2>/dev/null || echo '无')"
+	echo "DHCPv4     : $([ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] && echo '关闭' || echo '开启')"
+	echo "RA/DHCPv6  : $(uci -q get dhcp.lan.ra 2>/dev/null || echo 'server')"
+	echo "WAN 口     : $([ "$(uci -q get network.wan.disabled 2>/dev/null)" = "1" ] && echo '已禁用' || echo '启用') ($(wan_dev))"
+	if command -v wg >/dev/null 2>&1 && wg show wg0 >/dev/null 2>&1; then
+		port=$(wg show wg0 2>/dev/null | awk '/listening port/{print $3}')
+		echo "WireGuard  : 已启用（UDP ${port:-51820}）"
+	else
+		echo "WireGuard  : 未启用"
+	fi
+	echo "配置备份   : $([ -f "$BACKUP/created" ] && echo "$BACKUP（$(cat "$BACKUP/created")）" || echo '无')"
+	[ -n "$idx" ] && {
+		echo "LAN NAT    : $(uci -q get firewall.@zone[$idx].masq 2>/dev/null || echo '0')"
+		echo "LAN forward: $(uci -q get firewall.@zone[$idx].forward 2>/dev/null || echo '?')"
+	}
+	# 只读命令必须返回 0，否则 LuCI 会把状态页误判为执行失败
+	return 0
+}
+
+# bypass [上游] [本机IP]
+cmd_bypass() {
+	local up ip mask
+	ensure_conf
+
+	up="${1:-}"
+	if [ -z "$up" ]; then
+		up=$(pick_upstream) || up=""
+		[ -n "$up" ] || die "没探测到上游主路由，请显式指定：netmode bypass <主路由IP> [本机IP]"
+		echo "提示: 未指定上游，已自动探测到主路由 $up"
+	fi
+	is_host_ipv4 "$up" || die "主路由地址不合法: $up"
+
+	# 本机地址不写死：在 上游 同网段里挑空闲地址（优先 .10）
+	mask=$(lan_mask)
+	ip="${2:-}"
+	if [ -z "$ip" ]; then
+		ip=$(pick_free_lan "$up" "$mask" "$(lan_ip)") || ip=""
+		[ -n "$ip" ] || die "在 $up 所在网段找不到空闲地址，请显式指定：netmode bypass $up <本机IP>"
+		echo "提示: 未指定本机地址，已挑空闲地址 $ip"
+	fi
+	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
+
+	# 注意：不能在这里调用会 die 的函数——$( ) 只退出子 shell，父进程会拿着空串继续写配置
+	local newip
+	newip=$(resolve_bypass_lan "$ip" "$up") \
+		|| die "本机地址 $ip 与主路由 $up 不在同一网段/与主路由相同，或 LAN 掩码 $(lan_mask) 非法"
+	[ -n "$newip" ] || die "内部错误: 本机地址解析为空，已中止（未改动配置）"
+	ip="$newip"
+
+	need_yes "切换为旁路由？（本机 $ip，上游 $up，关 DHCP）" || exit 1
+	backup_once
+
+	uci -q set network.lan.proto='static'
+	uci -q set network.lan.ipaddr="$ip"
+	set_mode_marker bypass "$up"
+
+	uci -q set dhcp.lan.ignore='1'
+	uci -q set dhcp.lan.dhcpv6='disabled'
+	uci -q set dhcp.lan.ra='disabled'
+	uci -q set network.lan.gateway="$up"
+	uci -q set network.lan.dns="$up"
+	disable_wan
+	set_bypass_lan_firewall
+
+	commit_all
+	if ! reload_all; then
+		echo "警告: 重载异常，可执行: netmode restore"
+		log "bypass reload warning"
+	fi
+
+	if command -v ping >/dev/null 2>&1; then
+		ping -c1 -W2 "$up" >/dev/null 2>&1 \
+			|| echo "警告: 暂时 ping 不通 $up，请确认主路由地址与接线"
+	fi
+
+	log "bypass lan=$ip upstream=$up"
+	echo "已切换为【旁路由】模式"
+	echo "  本机地址  : $ip   （只做网关，不再发 DHCP）"
+	echo "  上游主路由: $up"
+	echo "  防火墙    : LAN forward=ACCEPT, LAN masq=1（回程经本机）"
+	echo "接下来把主路由 DHCP 的网关/DNS 指向 $ip，或只改需要走本机的终端。"
+	echo "后台: http://$ip"
+}
+
+# router [本机IP]  — 默认恢复 OpenWrt 官方 192.168.1.1
+cmd_router() {
+	local ip
+	ensure_conf
+	ip="${1:-}"
+	if [ -z "$ip" ]; then
+		if [ "${NETMODE_KEEP_LANIP:-0}" = "1" ]; then
+			ip=$(lan_ip)
+		else
+			ip=$DEFAULT_LAN_ROUTER
+		fi
+	fi
+	is_host_ipv4 "$ip" || die "本机地址不合法: $ip"
+
+	need_yes "恢复为主路由？（本机 $ip，开 DHCP/WAN）" || exit 1
+	backup_once
+
+	uci -q set network.lan.proto='static'
+	uci -q set network.lan.ipaddr="$ip"
+	set_mode_marker router
+	set_router_lan_firewall
+	sync_dhcp_pool
+	enable_wan
+	# 只把"没配过"的 WAN 拉成 DHCP；pppoe / static 保持用户原配置，不销毁
+	case "$(uci -q get network.wan.proto 2>/dev/null)" in
+		pppoe|static) : ;;
+		*)
+			uci -q set network.wan.proto='dhcp'
+			uci -q delete network.wan.username 2>/dev/null
+			uci -q delete network.wan.password 2>/dev/null
+			;;
+	esac
+
+	commit_all
+	if ! reload_all; then
+		echo "警告: 重载异常，可执行: netmode restore"
+	fi
+	log "router lan=$ip"
+	echo "已切换为【主路由】模式"
+	echo "  本机地址  : $ip"
+	echo "  DHCP/WAN  : 已开启；LAN 网关/DNS 已清空；LAN masq=0，WAN masq=1"
+	echo "后台: http://$ip"
+}
+
+cmd_lanip() {
+	[ -n "$1" ] || die "用法: netmode lanip <IP>"
+	is_host_ipv4 "$1" || die "$1 不是可用的主机 IPv4 地址"
+	need_yes "将本机 LAN IP 改为 $1？" || exit 1
+	backup_once
+	uci -q set network.lan.proto='static'
+	uci -q set network.lan.ipaddr="$1"
+	sync_dhcp_pool
+	uci -q commit network
+	uci -q commit dhcp
+	/etc/init.d/network reload >/dev/null 2>&1 || true
+	log "lanip -> $1"
+	echo "LAN IP 已设为 $1，请用新地址重新访问"
+}
+
+cmd_dhcp() {
+	case "$1" in
+		on)
+			uci -q set dhcp.lan.ignore='0'
+			uci -q set dhcp.lan.dhcpv6='server'
+			uci -q set dhcp.lan.ra='server'
+			sync_dhcp_pool
+			;;
+		off)
+			uci -q set dhcp.lan.ignore='1'
+			# 只关 v4 不够：odhcpd 仍会发 RA / DHCPv6，客户端照样拿到 IPv6 网关
+			uci -q set dhcp.lan.dhcpv6='disabled'
+			uci -q set dhcp.lan.ra='disabled'
+			;;
+		*)   die "用法: netmode dhcp on|off" ;;
+	esac
+	uci -q commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+	/etc/init.d/odhcpd restart >/dev/null 2>&1 || true
+	log "dhcp $1"
+	echo "本机 DHCP 已$([ "$1" = "on" ] && echo 开启 || echo 关闭)"
+}
+
+cmd_detect() {
+	local gw
+	gw=$(uci -q get network.lan.gateway 2>/dev/null)
+	[ -n "$gw" ] || gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+	[ -n "$gw" ] || gw=$(ip -4 route show 2>/dev/null | awk '/via/{print $3; exit}')
+	[ -n "$gw" ] && is_ipv4 "$gw" || gw=""
+	echo "$gw"
+}
+
+wizard_usage() {
+	echo "用法: netmode setup bypass <主路由IP> [本机IP]   # 本机不填=同网段挑空闲（优先 .10）"
+	echo "      netmode setup dhcp [本机IP]                 # 本机默认 $DEFAULT_LAN_ROUTER"
+	echo "      netmode setup pppoe <账号> <密码> [本机IP]"
+}
+
+# LuCI 向导入口：自动 NETMODE_YES=1
+cmd_setup() {
+	local kind="$1" ip="" up="" user="" pass=""
+	NETMODE_YES=1
+	export NETMODE_YES
+
+	case "$kind" in
+		bypass)
+			up="$2"; ip="$3"
+			is_host_ipv4 "$up" || die "主路由地址不合法"
+			# 未指定本机 IP → 由 cmd_bypass 在 上游 网段挑空闲地址
+			cmd_bypass "$up" "$ip"
+			;;
+		dhcp)
+			ip="${2:-$DEFAULT_LAN_ROUTER}"
+			is_host_ipv4 "$ip" || die "本机地址不合法"
+			backup_once
+			uci -q set network.lan.proto='static'
+			uci -q set network.lan.ipaddr="$ip"
+			ensure_conf
+			set_mode_marker router
+			uci -q set network.wan.proto='dhcp'
+			uci -q delete network.wan.username 2>/dev/null
+			uci -q delete network.wan.password 2>/dev/null
+			enable_wan
+			set_router_lan_firewall
+			sync_dhcp_pool
+			commit_all
+			reload_all || echo "警告: 重载异常，可执行 netmode restore"
+			log "setup dhcp lan=$ip"
+			echo "已配置为【主路由 · WAN 自动获取】"
+			echo "  WAN($(wan_dev)) : DHCP"
+			echo "  本机地址   : $ip"
+			echo "  防火墙    : LAN masq=0，WAN masq=1，lan→wan"
+			;;
+		pppoe)
+			user="$2"; pass="$3"; ip="${4:-$DEFAULT_LAN_ROUTER}"
+			[ -n "$user" ] && [ -n "$pass" ] || { wizard_usage; exit 1; }
+			is_pppoe_user "$user" || die "宽带账号含非法字符或过长"
+			is_pppoe_pass "$pass" || die "宽带密码含控制字符或过长"
+			is_host_ipv4 "$ip" || die "本机地址不合法"
+			backup_once
+			uci -q set network.lan.proto='static'
+			uci -q set network.lan.ipaddr="$ip"
+			ensure_conf
+			set_mode_marker router
+			uci -q set network.wan.proto='pppoe'
+			uci -q set network.wan.username="$user"
+			uci -q set network.wan.password="$pass"
+			enable_wan
+			set_router_lan_firewall
+			sync_dhcp_pool
+			commit_all
+			reload_all || echo "警告: 重载异常，可执行 netmode restore"
+			log "setup pppoe user=$user lan=$ip"
+			echo "已配置为【主路由 · PPPoE 拨号】"
+			echo "  宽带账号   : $user"
+			echo "  本机地址   : $ip"
+			echo "  防火墙    : LAN masq=0，WAN masq=1，lan→wan"
+			;;
+		*)
+			wizard_usage
+			exit 1
+			;;
+	esac
+}
+
+
+# ---------------------------------------------------------------------------
+# 自动适配当前网络（探测 → 决策 → 应用 → 验证 → 失败回滚）
+# ---------------------------------------------------------------------------
+
+# WAN 口有没有物理链路（看 carrier 而不是 operstate：
+# 旁路由模式下 WAN 被 disabled，operstate 恒为 down，看不出线上插没插线）
+wan_carrier() {
+	local dev
+	dev=$(wan_dev)
+	[ -n "$dev" ] || dev="eth1"      # H28K 的 WAN 口固定是 eth1，配置里没写也能看载波
+	[ -r "/sys/class/net/$dev/carrier" ] || return 1
+	[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = "1" ]
+}
+
+# LAN 侧是否有外部 DHCP 服务器（主路由）。有则输出其地址，没有返回 1。
+#
+# 为什么要先把自己的 dnsmasq 停掉：本机在路由模式时也在 br-lan 上发 DHCP，
+# udhcpc 可能收到自己发的 offer（serverid 就是本机地址），而最常见的现场
+# 恰恰是「本机 .1、主路由也是 .1」——靠 serverid==本机地址来排除自己，会把
+# 真正的主路由一起排除掉。所以探测期间临时 dhcp.lan.ignore=1（约 5 秒不
+# 发 DHCP，已连上的终端不受影响），探测完立刻恢复。
+probe_peer() {
+	local dev out="/tmp/netmode-probe.env" was resume=0 serverid router
+	dev=$(uci -q get network.lan.device 2>/dev/null)
+	[ -n "$dev" ] || dev="br-lan"
+	command -v udhcpc >/dev/null 2>&1 || return 1
+
+	was=$(uci -q get dhcp.lan.ignore 2>/dev/null)
+	if [ "$was" != "1" ]; then
+		uci -q set dhcp.lan.ignore='1'
+		uci -q commit dhcp 2>/dev/null
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+		resume=1
+		sleep 1
+	fi
+
+	rm -f "$out"
+	udhcpc -i "$dev" -n -q -t 2 -T 2 -s /usr/lib/netmode/dhcp-probe.sh >/dev/null 2>&1 || true
+
+	if [ "$resume" = "1" ]; then
+		# 无论探测结果如何都要恢复，否则 LAN 上没人发 DHCP
+		if [ -n "$was" ]; then
+			uci -q set dhcp.lan.ignore="$was"
+		else
+			uci -q delete dhcp.lan.ignore
+		fi
+		uci -q commit dhcp 2>/dev/null
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || /etc/init.d/dnsmasq restart >/dev/null 2>&1
+	fi
+
+	[ -f "$out" ] || return 1
+	serverid=$(sed -n 's/^serverid=//p' "$out")
+	router=$(sed -n 's/^router=//p' "$out")
+	# 优先用 DHCP 里的 router 选项（那是真正的网关），没有再用 serverid。
+	# 个别服务器给多个网关，只取第一个。
+	local v
+	for v in "$router" "$serverid"; do
+		[ -n "$v" ] || continue
+		v=${v%%,*}; v=${v%% *}
+		if is_host_ipv4 "$v"; then
+			echo "$v"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 目标地址是否空闲：ping 不通且邻居表里没有
+addr_free() {
+	[ -n "$1" ] || return 1
+	ping -c1 -W1 "$1" >/dev/null 2>&1 && return 1
+	ip neigh show "$1" 2>/dev/null | grep -q "REACHABLE\|STALE\|DELAY" && return 1
+	return 0
+}
+
+# 本机地址是否落在当前 DHCP 池里：池里的地址可能已经租给别的终端，
+# 切旁路由（关 DHCP）时继续用它会和那台终端撞车。
+pool_hit() {
+	local s l n
+	s=$(uci -q get dhcp.lan.start 2>/dev/null)
+	l=$(uci -q get dhcp.lan.limit 2>/dev/null)
+	case "$s" in ''|*[!0-9]*) return 1 ;; esac
+	case "$l" in ''|*[!0-9]*) return 1 ;; esac
+	n=${1##*.}
+	[ "$n" -ge "$s" ] && [ "$n" -lt $((s + l)) ]
+}
+
+# 旁路由需要换地址时挑一个：优先 .10，其次 .20/.30…，最后 .2 起
+pick_free_lan() {
+	local up="$1" mask="$2" cur="$3" base cand
+	[ -n "$up" ] || return 1
+	base=${up%.*}
+	for cand in .10 .20 .30 .40 .50 .60 .2 .3 .4 .5; do
+		cand="$base$cand"
+		[ "$cand" = "$up" ] && continue
+		[ "$cand" = "$cur" ] && continue
+		same_subnet "$cand" "$up" "$mask" || continue
+		is_host_ipv4 "$cand" || continue
+		addr_free "$cand" && { echo "$cand"; return 0; }
+	done
+	return 1
+}
+
+# 探测结果（key=value，便于 status/dry-run 阅读）
+detect_env() {
+	local dev proto ipaddr gw peer link net
+	dev=$(wan_dev)
+	proto=$(uci -q get network.wan.proto 2>/dev/null)
+	ipaddr=$(uci -q get network.wan.ipaddr 2>/dev/null)
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+	# 自己发的 offer 会被 probe_peer 按 serverid 排掉，所以开着 DHCP 也能探测
+	peer=$(probe_peer 2>/dev/null)
+	link="down"
+	wan_carrier && link="up"
+	net="no"
+	if [ -n "$gw" ] && ping -c1 -W2 "$gw" >/dev/null 2>&1; then net="yes"
+	elif ping -c1 -W2 223.5.5.5 >/dev/null 2>&1; then net="yes"
+	fi
+	printf 'wan_dev=%s\nwan_link=%s\nwan_proto=%s\nwan_ip=%s\nwan_gw=%s\nwan_disabled=%s\nlan_ip=%s\nlan_mask=%s\nlan_dhcp=%s\nlan_peer=%s\ninternet=%s\n' \
+		"${dev:-无}" "$link" "${proto:-无}" "${ipaddr:-无}" "${gw:-无}" \
+		"$(uci -q get network.wan.disabled 2>/dev/null)" "$(lan_ip)" "$(lan_mask)" \
+		"$([ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] && echo off || echo on)" \
+		"${peer:-无}" "$net"
+}
+
+# 应用后自检：旁路由看上游通不通（ICMP 被拦时退一步看 ARP 有没有解析），
+# 主路由看默认路由有没有起来。主路由拿不到地址时不回滚——接线是对的，
+# 回滚也解决不了上游问题，反而把用户刚做的改动撤掉。
+verify_net() {
+	local up="$1" i=0
+	while [ "$i" -lt 5 ]; do
+		sleep 2
+		if [ -n "$up" ]; then
+			ping -c1 -W2 "$up" >/dev/null 2>&1 && return 0
+			# 上游禁 ping 但 ARP 通了，也算网络是通的
+			ip neigh show "$up" 2>/dev/null | grep -q "REACHABLE\|STALE\|DELAY" && return 0
+		else
+			ip -4 route show default 2>/dev/null | grep -q '^default' && return 0
+		fi
+		i=$((i + 1))
+	done
+	if [ -z "$up" ] && wan_carrier; then
+		echo "提示: WAN 口有链路但还没拿到地址（PPPoE 可能仍在拨号），保留本次配置" >&2
+		return 0
+	fi
+	return 1
+}
+
+cmd_auto() {
+	local dry=0 mode target up peer gw cur mask why hint=""
+	case "${1:-}" in
+		--dry-run|-n) dry=1 ;;
+		enable)
+			ensure_conf
+			uci -q set ${CONF}.@mode[0].auto='1'
+			uci -q commit ${CONF}
+			/etc/init.d/netmode-auto enable >/dev/null 2>&1 || true
+			echo "已开启开机自动适配（关闭: netmode auto disable）"
+			return 0
+			;;
+		disable)
+			ensure_conf
+			uci -q set ${CONF}.@mode[0].auto='0'
+			uci -q commit ${CONF}
+			/etc/init.d/netmode-auto disable >/dev/null 2>&1 || true
+			echo "已关闭开机自动适配"
+			return 0
+			;;
+		status)
+			detect_env
+			if [ "$(uci -q get ${CONF}.@mode[0].auto 2>/dev/null)" = "1" ]; then
+				echo "auto=on"
+			else
+				echo "auto=off"
+			fi
+			return 0
+			;;
+	esac
+
+	ensure_conf
+	mask=$(lan_mask)
+	cur=$(lan_ip)
+	is_valid_mask "$mask" || die "LAN 掩码非法（$mask），无法自动适配"
+
+	gw=$(ip -4 route show default 2>/dev/null | awk '/^default/{print $3; exit}')
+
+	# 判定顺序：
+	#   1) WAN 口插着线 → 主路由接法。接线决定拓扑，WAN 还没拿到地址也算。
+	#   2) WAN 口没线、LAN 口探到外部 DHCP 服务器 → 旁路由接法。
+	#   3) 都不满足 → 判断不了，一个字节都不改（免得把独立组网的机器改成旁路由）。
+	if wan_carrier; then
+		mode=router
+		up=""
+		target="$cur"
+		why="WAN 口有链路，按主路由接法处理${gw:+（网关 $gw）}"
+	else
+		peer=$(probe_peer 2>/dev/null)
+		if [ -z "$peer" ]; then
+			echo "判断不了当前接法：WAN 口没插线，LAN 口也没探测到别的 DHCP 服务器。"
+			echo "确认网线插在上级设备的 LAN 口，或用向导手动选模式。"
+			return 1
+		fi
+		mode=bypass
+		up="$peer"
+		why="WAN 口没插线，LAN 口探测到 DHCP 服务器 $peer"
+		if [ -n "$cur" ] && [ "$cur" != "$up" ] && same_subnet "$cur" "$up" "$mask" \
+		   && { [ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] || ! pool_hit "$cur"; }; then
+			target="$cur"
+		else
+			target=$(pick_free_lan "$up" "$mask" "$cur")
+			[ -n "$target" ] || die "找不到可用本机地址（上游 $up，掩码 $mask）"
+		fi
+	fi
+	[ -n "$target" ] || target="$cur"
+
+	echo "探测结果："
+	echo "  判断     : $([ "$mode" = "bypass" ] && echo 旁路由 || echo 主路由)——$why"
+	echo "  本机地址 : ${cur:-未配置} → ${target:-保持}"
+	[ -n "$up" ] && echo "  上游     : $up"
+
+	if [ "$dry" = "1" ]; then
+		echo "（--dry-run：只探测，最终配置不变；探测期间会短暂停发 DHCP）"
+		return 0
+	fi
+
+	# 已经是这个接法就不折腾（避免无谓断网）
+	if [ "$mode" = "bypass" ] && [ "$(detect_mode)" = "bypass" ] \
+	   && [ "$cur" = "$target" ] && [ "$(upstream)" = "$up" ]; then
+		echo "当前已经是旁路由接法，未做改动"
+		return 0
+	fi
+	if [ "$mode" = "router" ] && [ "$(detect_mode)" = "router" ] \
+	   && [ "$(uci -q get network.wan.disabled 2>/dev/null)" != "1" ]; then
+		echo "当前已经是主路由接法，未做改动"
+		return 0
+	fi
+
+	if [ "$mode" = "bypass" ]; then
+		cmd_bypass "$up" "$target" || return 1
+	else
+		cmd_router "$target" || return 1
+		[ -n "$target" ] && [ "$target" != "$DEFAULT_LAN_ROUTER" ] && \
+			hint="提示: 主路由默认地址是 $DEFAULT_LAN_ROUTER，要改可执行 netmode lanip $DEFAULT_LAN_ROUTER"
+	fi
+
+	if verify_net "$up"; then
+		log "auto: $mode lan=$target up=$up"
+		echo "自动适配完成：$([ "$mode" = "bypass" ] && echo 旁路由 || echo 主路由)，本机 $target${up:+，上游 $up}"
+		[ -n "$hint" ] && echo "$hint"
+		return 0
+	fi
+
+	echo "警告：应用后自检没通过（$([ -n "$up" ] && echo "ping/ARP 都不通 $up" || echo "没拿到默认路由")），正在回滚…" >&2
+	log "auto: verify failed, rollback"
+	if cmd_restore >/dev/null 2>&1; then
+		echo "已回滚到改动前的配置。请检查网线插口和上级设备。" >&2
+	else
+		echo "回滚也失败了，请立刻 SSH 上去执行: netmode restore" >&2
+	fi
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+# LuCI「自定义命令」按 shell 规则拆词后会给含 "=" 的参数补引号，
+# 'NETMODE_YES=1' 会被当成命令名执行失败；所以这里额外支持 --yes/-y 开关。
+while :; do
+	case "${1:-}" in
+		-y|--yes) NETMODE_YES=1; export NETMODE_YES; shift ;;
+		*) break ;;
+	esac
+done
+
+case "${1:-}" in
+	status)  cmd_status ;;
+	bypass)  shift; cmd_bypass "$@" ;;
+	router)  shift; cmd_router "$@" ;;
+	lanip)   shift; cmd_lanip "$@" ;;
+	dhcp)    shift; cmd_dhcp "$@" ;;
+	detect)  cmd_detect ;;
+	setup)   shift; cmd_setup "$@" ;;
+	restore) shift; cmd_restore "$@" ;;
+	backups) cmd_backups ;;
+	auto)    shift; cmd_auto "$@" ;;
+	*)
+		echo "用法: netmode {status|bypass [上游] [本机IP]|router [本机IP]|lanip <IP>|dhcp on|off|detect|setup ...|auto [--dry-run|enable|disable|status]|restore [时间戳]|backups}"
+		echo "  旁路由本机地址不填=在上游网段挑空闲（优先 .10）；主路由默认本机 $DEFAULT_LAN_ROUTER"
+		exit 1
+		;;
+esac
