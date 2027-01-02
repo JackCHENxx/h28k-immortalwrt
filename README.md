@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/JackCHENxx/h28k-immortalwrt/main/sc
 
 ## 角色切换（手动）
 
-角色切换版与全功能版带 `luci-app-netmode`：LuCI 一级菜单 **网络向导**（`/cgi-bin/luci/admin/netmode`），三张卡片 + 一个「自动检测并适配」按钮。旁路由参数页可以自填 DNS，默认是阿里 DNS（`223.5.5.5` / `223.6.6.6`，多个用空格或逗号分隔）。
+角色切换版与全功能版带 `luci-app-netmode`：LuCI 一级菜单 **网络向导**（`/cgi-bin/luci/admin/netmode`），三张卡片 + 一个「自动检测并适配」按钮。旁路由参数页可以自填 DNS，默认是阿里 DNS（`223.5.5.5,223.6.6.6`，多个用空格或逗号分隔）。
 
 | 卡片 | 做什么 | 命令 |
 | --- | --- | --- |

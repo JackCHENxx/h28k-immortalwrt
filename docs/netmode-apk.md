@@ -49,9 +49,9 @@ rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
 
 ## 使用边界
 
-- 切成旁路由会把本机 LAN 地址换成上游网段里的空闲地址（优先 `10`），并关闭本机 DHCP；旁路由参数页可自填 DNS（空格/逗号分隔多个 IPv4），默认阿里 DNS `223.5.5.5 223.6.6.6`（`netmode setup bypass <主路由IP> [本机IP] [DNS]`）。切回主路由回到 `192.168.1.1` 并开 DHCP。切换后当前连接的地址会变，需要按新地址重新进 LuCI。
+- 切成旁路由会把本机 LAN 地址换成上游网段里的空闲地址（优先 `10`），并关闭本机 DHCP；旁路由参数页可自填 DNS（空格/逗号分隔多个 IPv4），默认阿里 DNS `223.5.5.5,223.6.6.6`（`netmode setup bypass <主路由IP> [本机IP] [DNS]`）。切回主路由回到 `192.168.1.1` 并开 DHCP。切换后当前连接的地址会变，需要按新地址重新进 LuCI。
 - 1.0-r5 起写 LAN IPv4 会同时写入 `netmask`（并可从 `ipaddr` 的 `/prefix` 解析）；旧版 r4 及以前会丢掉 `/24`，导致旁路由后 `br-lan` 变 `/32`、IPv4 ping/TCP 全断（IPv6 链路本地仍能开 LuCI），已在 r5 修复。
-- 1.0-r6：网络向导移到 LuCI 一级菜单；旁路由参数页增加 DNS 输入框，默认阿里 DNS `223.5.5.5 223.6.6.6`，可自定义多个（空格/逗号分隔）。
+- 1.0-r6：网络向导移到 LuCI 一级菜单；旁路由参数页增加 DNS 输入框，默认阿里 DNS `223.5.5.5,223.6.6.6`，可自定义多个（界面用逗号分隔，写入 UCI 时为空格分隔）。
 - 覆盖安装同版本或旧版本请带 `--force-reinstall`：`apk add --allow-untrusted --force-reinstall /tmp/luci-app-netmode-1.0-r6.apk`。
 - 「宽带拨号」模式要求设备上有 `ppp` + `ppp-mod-pppoe`（官方镜像默认没装，需要时 `apk add ppp ppp-mod-pppoe`）。
 - WireGuard 页按 `/usr/bin/wgctl` 是否存在门控（`menu.d` 里 `depends.fs` 检查可执行文件）—— 没有 `wireguard-tools` 时不显示入口，也不报错。

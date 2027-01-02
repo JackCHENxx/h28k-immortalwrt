@@ -24,8 +24,8 @@
 CONF=netmode
 # 主路由模式沿用 OpenWrt 官方默认 LAN 地址，不自己发明网段
 DEFAULT_LAN_ROUTER=192.168.1.1
-# 旁路由默认 DNS：阿里公共 DNS（223.5.5.5 / 223.6.6.6），向导里可改成自定义
-DEFAULT_BYPASS_DNS="223.5.5.5 223.6.6.6"
+# 旁路由默认 DNS：阿里公共 DNS，面向用户按逗号分隔；写入 UCI 前由 normalize_dns_list 规范成空格分隔
+DEFAULT_BYPASS_DNS="223.5.5.5,223.6.6.6"
 # 旁路由本机地址不写死（见 pick_free_lan：在上游网段挑空闲，优先 .10）
 BACKUP=/etc/netmode-backup
 BACKUP_KEEP=5
@@ -499,7 +499,7 @@ resolve_bypass_lan() {
 # ---------------------------------------------------------------------------
 
 cmd_status() {
-	local idx marked actual
+	local idx marked actual lan_dns
 	ensure_conf
 	idx=$(zone_idx lan)
 	marked=$(uci -q get ${CONF}.@mode[0].mode 2>/dev/null || echo '未设置')
@@ -511,7 +511,8 @@ cmd_status() {
 	echo "LAN IP     : $(lan_ip)"
 	echo "主路由     : $(upstream)"
 	echo "LAN 网关   : $(uci -q get network.lan.gateway 2>/dev/null || echo '无')"
-	echo "LAN DNS    : $(uci -q get network.lan.dns 2>/dev/null || echo '无')"
+	lan_dns=$(uci -q get network.lan.dns 2>/dev/null || echo '无')
+	echo "LAN DNS    : $(printf '%s' "$lan_dns" | tr ' ' ',')"
 	echo "DHCPv4     : $([ "$(uci -q get dhcp.lan.ignore 2>/dev/null)" = "1" ] && echo '关闭' || echo '开启')"
 	echo "RA/DHCPv6  : $(uci -q get dhcp.lan.ra 2>/dev/null || echo 'server')"
 	echo "WAN 口     : $([ "$(uci -q get network.wan.disabled 2>/dev/null)" = "1" ] && echo '已禁用' || echo '启用') ($(wan_dev))"
@@ -532,7 +533,7 @@ cmd_status() {
 
 # bypass [上游] [本机IP] [DNS]
 cmd_bypass() {
-	local up ip mask dns dns_norm
+	local up ip mask dns dns_norm dns_show
 	ensure_conf
 
 	up="${1:-}"
@@ -565,8 +566,9 @@ cmd_bypass() {
 		|| die "DNS 地址不合法: $dns（应为 IPv4，多个用空格或逗号分隔）"
 	[ -n "$dns_norm" ] || die "内部错误: DNS 解析为空，已中止（未改动配置）"
 	dns="$dns_norm"
+	dns_show=$(printf '%s' "$dns" | tr ' ' ',')
 
-	need_yes "切换为旁路由？（本机 $ip，上游 $up，DNS $dns，关 DHCP）" || exit 1
+	need_yes "切换为旁路由？（本机 $ip，上游 $up，DNS $dns_show，关 DHCP）" || exit 1
 	backup_once
 
 	uci -q set network.lan.proto='static'
@@ -596,7 +598,7 @@ cmd_bypass() {
 	echo "已切换为【旁路由】模式"
 	echo "  本机地址  : $ip   （只做网关，不再发 DHCP）"
 	echo "  上游主路由: $up"
-	echo "  DNS       : $dns"
+	echo "  DNS       : $dns_show"
 	echo "  防火墙    : LAN forward=ACCEPT, LAN masq=1（回程经本机）"
 	echo "接下来把主路由 DHCP 的网关/DNS 指向 $ip，或只改需要走本机的终端。"
 	echo "后台: http://$ip"
